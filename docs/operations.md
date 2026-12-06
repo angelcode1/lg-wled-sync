@@ -4,7 +4,7 @@ Use `<tv-ip>` explicitly. Never add a private address or populated configuration
 
 ## Local gate
 
-Install [cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/) before running host checks. CI uses nextest 0.9.146.
+Install [cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/) before running host checks. CI uses nextest 0.9.152.
 
 ```bash
 make check
@@ -14,7 +14,7 @@ Run only the Rust tests with `make test` or `cargo nextest run --locked`.
 
 ### Optional Nix development environment
 
-`nix develop` supplies Rust 1.99.1 with rustfmt, Clippy and the ARMv7 standard library,
+`nix develop` supplies Rust 1.100.1 with rustfmt, Clippy and the ARMv7 standard library,
 plus nextest, uv/Python, Bun/Node, pkg-config and host build/package utilities. The
 checked-in `flake.lock` pins nixpkgs and rust-overlay. Supported hosts are Apple
 Silicon macOS and ARM64/x86-64 Linux. Nix runs on the build computer, not the TV.
@@ -60,8 +60,8 @@ The dashboard's `/capture-patterns` page shows nominal SDR patches. Load it in t
 
 ## Compatible inputs and automatic pause
 
-The supported capture policy is HDMI-only. A bounded foreground-app observation
-checks the standard Luna `getForegroundAppInfo` interface every two seconds.
+The supported capture policy is HDMI-only. Persistent Luna subscriptions observe
+`getForegroundAppInfo`, `tvpower/power/getPowerState` and `videooutput/getStatus`.
 Known HDMI app IDs 1–4 permit capture; built-in apps (including Netflix) and Home
 release capture/output sessions and report `pipeline_state: unsupported_source`.
 The dashboard explains that it is waiting for HDMI rather than retrying the
@@ -77,10 +77,24 @@ not been canonically mapped to a DRM condition. PicCap documents limitations for
 This release does not attempt to bypass those restrictions.
 
 Source, power, dynamic-range and frame-rate observations use `src/luna.rs`:
-1.5-second deadline, 64 KiB reply limit and killed/reaped failed children. It
+1.5-second query/initial subscription deadline, 64 KiB per-reply limit and killed/reaped failed children. It
 retains piped stdin until the reply because this firmware's `luna-send` otherwise
-silently exits at EOF. Frame-rate polling is capped at once every two seconds.
+silently exits at EOF. Healthy subscriptions stay open while unchanged and do not
+poll. Failed feeds use bounded one-shot fallback and two-second reconnect delays.
+Startup and explicit display-control requests still use bounded one-shot queries.
+Automatic capture cadence uses the connected MAIN HDMI plane's reported frame rate;
+the dashboard's video snapshot shares the cached video subscription. Audio-driver,
+ARC and cached genre diagnostics are sampled on request.
 No foreground-app identifiers, titles or reply bodies are exposed in error logs.
+
+A known MAIN HDMI disconnect/mute or change in port, dimensions, frame rate or reported dynamic range
+arms a separate transition hold. The daemon replays the last successful output
+without updating sampling history until a ready signal supplies a non-black frame,
+for at most five seconds. Further format notifications cannot extend the same hold.
+The ordinary pixel-black hold/fade remains active outside that window. Stop, standby,
+unsupported apps, output disable and terminal capture faults retain priority; a
+lost event feed cancels the transition hold. Temporary buffer unavailability during the hold retries the current capture session.
+If the hold expires while buffers remain unavailable, normal bounded recovery resumes. No hardware frame or cached output is fabricated.
 
 For TV validation, observe HDMI → app/Home → HDMI, verify capture release and
 automatic recovery, then repeat after manual Stop to confirm it stays stopped.
@@ -100,8 +114,9 @@ The transfer action reads `TV_IP=<tv-ip>` from `~/.config/lg-hue-sync/device.env
 
 Ordinary builds and transfers no longer require Docker after native setup.
 **Update Rust toolchain** refreshes rustup stable, runs host checks, and builds
-natively. Docker must be running for explicit fallback/image/cache operations;
-`make docker-toolchain-update` refreshes its image separately. Transfer preserves
+natively. The selected container runtime must be running for explicit fallback,
+image, and cache operations. `make docker-toolchain-update` refreshes the builder
+image. Transfer preserves
 the TV's paired `config.json`, verifies the uploaded binary checksum, and restarts
 the daemon.
 
@@ -120,12 +135,28 @@ Required result: 32-bit ARM Linux ELF with no required symbol newer than `GLIBC_
 against the extracted Buster sysroot. See setup below. Missing native tools fail
 with setup/fallback instructions; no automatic toolchain switch occurs.
 
+### Container build with Docker or Kiri
+
+```bash
+# Docker Desktop or Docker Engine with its context active
+make build-docker
+
+# Kiri on macOS after opening the app and setting up its Docker context
+DOCKER_CONTEXT=kiri make build-docker
+```
+
+Kiri uses the `docker` CLI through its Docker-compatible engine. If `kiri` is
+already the active context, `make build-docker` works directly. The explicit
+`DOCKER_CONTEXT` applies to that invocation. Docker users and Linux CI can keep
+their existing setup. [Kiri build documentation](https://docs.runkiri.com/docker/builds/)
+
 `make build-docker` explicitly uses `docker/Dockerfile.cross`, which bakes the
 archived Buster packages, stable Rust, ARM target and linker into the cached
 builder. The image stays at its installed Rust version until
-`make docker-toolchain-update` refreshes it. Named Cargo/target volumes preserve
-incremental fallback builds. `make cross-clean` removes the image and those
-volumes; it does not remove the native SDK/sysroot/cache.
+`make docker-toolchain-update` refreshes it. Docker and Kiri keep their own
+images and named Cargo/target volumes. Use the intended context for image and
+cache operations. `make cross-clean` removes the builder images and volumes in
+that context while preserving the native SDK, sysroot, and cache.
 
 Codex and local developers use the native default. Linux GitHub Actions explicitly
 runs `make build-docker`; its ordinary job separately checks formatting, host
@@ -243,6 +274,12 @@ checks and supervised TV validation. No candidate is copied, deployed or
 published by this command. The native build remains the default and the cached
 Docker build remains the validated fallback.
 
+## Optional MQTT output
+
+Add an `mqtt` object to the TV's local QSync configuration and restart the daemon to enable publishing. Set `host` to the broker address and `client_id` to a unique ID using letters, digits, underscores, or hyphens. Set `port` as needed. It defaults to 1883. For TLS, set `tls` to true and use your broker's TLS port and a certificate trusted by the TV. The optional `username` and `password` must be supplied together over TLS. Omit the object to disable MQTT.
+
+QSync publishes retained JSON at `qsync/<client_id>/status` and retained `online` or `offline` at `qsync/<client_id>/availability`. The payload includes pipeline state, output connections, daemon version, and the most recently sampled signal diagnostics. Configure Home Assistant MQTT sensors against these topics if you want MQTT consumers. The QSync integration already exposes its native entities through the existing status stream. Bonjour advertises the web dashboard independently.
+
 ## First install
 
 Root SSH must already work; rooting is a separate owner action.
@@ -298,7 +335,7 @@ The update retains `config.json`, backs up the previous binary, uploads through 
 
 ## Apple Shortcuts and presets
 
-On the same trusted LAN, create an Apple Shortcut with a **URL** action set to `http://<tv-ip>:8088/api/presets/neutral`, followed by **Get Contents of URL** with method **POST** and no request body. Replace `neutral` with `highChroma`, `neonContrast`, `darkSceneDetail`, `fastResponse`, or `lowStimulation` for the other dashboard presets. A successful request returns `{"status":"ok"}`; an unknown name returns HTTP 400. The existing `POST /api/start` and `POST /api/stop` endpoints can be used in separate Shortcuts.
+On the same trusted LAN, create an Apple Shortcut with a **URL** action set to `http://<tv-ip>:8088/api/presets/neutral`, followed by **Get Contents of URL** with method **POST** and no request body. Replace `neutral` with `softColor` or `vividColor` for the other dashboard colour choices. Legacy names `highChroma`, `neonContrast`, `darkSceneDetail`, `fastResponse`, and `lowStimulation` remain accepted by HTTP; the last two retain full-profile behaviour. A successful request returns `{"status":"ok"}`; an unknown name returns HTTP 400. The existing `POST /api/start` and `POST /api/stop` endpoints can be used in separate Shortcuts.
 
 Preset changes affect live settings only. Use the dashboard's **Save Settings** control, or `POST /api/save-config`, to keep the chosen settings after restart. Presets preserve Hue/Nanoleaf output trims, device enablement, alignment, and other non-preset controls. Port 8088 has no authentication; keep it on the trusted LAN and do not forward it to the Internet. No Shortcut or API call is needed to edit the TV's `config.json` directly.
 
@@ -314,19 +351,96 @@ The HTTP API remains unauthenticated and LAN-only. JSON extraction failures can 
 
 ## Captured-frame tuning preview
 
-The Tuning workspace stacks Ambient style, a full-width adjusted-image preview with optional light-region overlays, a compact preview toolbar and a horizontally scrolling bank of vertical faders. Fader thumbs and values enlarge on focus without changing track geometry. Preview limitations are available from its info control; faders show contextual help below the bank. Devices, Calibration and Maintenance live on the Devices tab. It can capture an in-memory RGB thumbnail from QSync's existing hardware HDMI frames. It never starts a second capture pipeline. Copying is demand-driven, capped at 128 × 72 and one frame per second, with a two-second lease. Leaving Tuning or hiding the page stops browser requests; the capture loop skips copying once the lease expires. Source pause clears the cached frame. Frozen thumbnails remain in the browser until replaced or the page closes.
+Press **Capture frame** to tune against a frozen image. Enable **Live HDMI preview** to subscribe to unadjusted thumbnails at up to one frame per second. **Light regions** is a touch-sized pressed-state button that shows or hides the overlay. The Tuning workspace stacks Ambient style, a full-width adjusted-image preview with optional light-region overlays, a compact preview toolbar and a horizontally scrolling bank of vertical faders. Fader thumbs and values enlarge on focus without changing track geometry. Preview limitations are available from its info control; faders show contextual help below the bank. Devices, Calibration and Maintenance live on the Devices tab. It can capture an in-memory RGB thumbnail from QSync's existing hardware HDMI frames. It never starts a second capture pipeline. Copying is demand-driven, capped at 128 × 72 and one frame per second, with a two-second lease. Leaving Tuning or hiding the page closes the live subscription. A frozen-frame request can keep the two-second lease alive. Source pause clears the cached frame. Frozen thumbnails remain in the browser until replaced or the page closes.
 
 `GET /api/preview/frame` returns a recent thumbnail, 202 while waiting, or 409 when hardware sync is not running. `POST /api/preview/render` applies the shared Rust static colour transform to supplied bounded RGB pixels without changing settings. Rendering permits one worker and at most ten requests per second; dashboard edits debounce at 200 ms. JSON bodies are limited to 512 KiB. Responses use `Cache-Control: no-store`; no images are written to disk. Like the existing unauthenticated HTTP API, preview endpoints are available to clients that can reach the TV's LAN port.
 
 The adjusted image demonstrates brightness, saturation, gamma, black gating and the legacy midtone lift. They do not simulate regional peak weighting, spatial sampling, temporal response, device output trims, physical lamp colour or calibrated HDR display reproduction. Native-app video metadata does not establish native-app frame capture support. Run `bun scripts/test_frame_preview.mjs` for the focused browser-state self-check.
 
-Save and Reset live in Advanced tuning. Ambient presets remain selected while tuning. Save stores the active preset name and its tuned colour/sampling values in `preset_overrides`, alongside the existing atomic configuration save. Selecting another preset recalls its saved override or factory values; selecting the active preset preserves unsaved edits. Reset applies factory tuning live and requires Save to persist. Saving factory values removes that preset’s override. Device output trims, output enablement, pairing and alignment are not part of preset overrides. Legacy configurations retain their current tuning with no inferred active preset.
+Save and Reset live in Advanced tuning. Ambient presets remain selected while tuning. Save stores the active preset name and its tuned colour/sampling values in `preset_overrides`, alongside the existing atomic configuration save. Selecting another preset recalls its saved override or factory values; selecting the active preset preserves unsaved edits. Reset applies factory colour tuning and schedules autosave, preserving response, spatial blending and processing options. Saving factory values removes that preset’s override. Device output trims, output enablement, pairing and alignment are not part of preset overrides. Legacy configurations retain their current tuning; new configurations start with the three middle choices.
 
 ## Input and output diagnostics
 
-The dashboard's Diagnostics tab shows display-driver output refresh/state, scaled video-plane size, HDMI video timing, internal decoder video, eARC/output routing and QSync capture/output rates. Output refresh is separate from content frame rate; plane size is not a panel-resolution measurement. Internal video requires a connected MAIN VDEC plane. HDMI transport and decoder details remain omitted from the dashboard pending further validation. `GET /api/status` includes a cached `diagnostics` snapshot and `sampled_unix_ms`; hardware queries run in the background at most once per two-second cycle, independent of browser refresh. Known standby clears diagnostics instead of polling hardware. Missing or stale fields remain unavailable.
+### Companion HLS screen stream
+
+Streaming is off by default: no companion is launched automatically and no NV12
+frames are copied without an active receiver lease. The Streaming tab does not
+auto-connect. Start the companion explicitly only when streaming is wanted.
+
+
+The Streaming tab embeds the companion's viewer without changing lighting
+settings. Enter an explicit companion origin reachable from that browser; the
+address is remembered only in browser storage. The host serves a local hls.js
+Media Source player, with native HLS fallback only where MSE is unavailable.
+A compatible external player such as IINA can open the playlist link directly.
+Leaving or hiding the tab unloads the iframe. The companion continues until stopped.
+
+`GET /api/stream/nv12?fps=10` opens one persistent HTTP connection to QSync's
+existing hardware capture. It starts no second capture. Export is opt-in,
+latest-frame only, with owned plane copies, a two-second renewable lease and a
+1–15 FPS source ceiling. The current vtCapture backend is qualified for export;
+other backends return 501. Accepted geometry is even-sized, up to 640 × 360,
+with source stride validated up to 4096 bytes and total plane footprint up to
+2 MiB. Padded source rows are packed before transmission. This does not change
+capture resolution or lighting cadence; the C1 retains its configured 320 × 180.
+
+Each packet contains a four-byte big-endian JSON-header length, UTF-8 metadata,
+then Y and interleaved UV bytes. Version 1 metadata identifies NV12, dimensions,
+plane strides/sizes, capture wall-clock milliseconds, monotonic sequence, and
+QSync's current BT.601 limited-range interpretation. Source timestamps represent
+capture acquisition, not HDMI presentation timestamps or proof of changing
+picture content. This uses Hyperion's NV12 plane-transport approach but is not
+wire-compatible with its FlatBuffers protocol. The endpoint shares the existing
+unauthenticated LAN API boundary and sends `Cache-Control: no-store`.
+
+A second receiver gets 429, inactive capture gets 409 and an invalid rate gets
+400. Pause/fault/source change clears the frame and ends the connection; a
+receiver must reconnect explicitly after capture resumes. Slow receivers cannot
+build an application frame queue; a stalled lease stops capture copying. The
+128 × 72 frozen tuning preview remains independent.
+
+The companion requires Python 3.11+, installed host FFmpeg, and the locally
+installed player asset (`bun install --cwd frontend`). No CDN is used and no
+HLS engine is embedded in the daemon dashboard. It defaults to
+persistent NV12, ten captured frames/s and ten encoded frames/s:
+
+```bash
+uv run --no-project python scripts/hls_screen.py \
+  --tv-url http://<tv-ip>:8088 --output /absolute/new/private-directory \
+  --source-fps 10 --fps 10
+```
+
+Tune `--source-fps` (1–15) independently of `--fps` (1–30). Higher rates are
+requests/ceilings, not measured guarantees. Geometry follows the configured TV
+capture; exporting does not persist new TV configuration. The viewer binds to
+localhost, normally port 18090, so it is reachable only on that computer. Stop
+with Ctrl-C. No autostart service or network-wide host listener is installed.
+The viewer reports received capture rate, encoded rate, time since the latest
+capture arrived, and repeats separately. Arrival age is not calibrated end-to-end
+latency. The host uses the standard HTTP server with keepalive, file metadata and
+conditional requests. HLS uses two-second segments. Request counters in
+`/status.json` distinguish normal refresh from a playlist request storm.
+Encoding is host-side H.264 with bounded rolling HLS segments; no LG
+encoder is invoked. No audio source has been qualified or connected.
+
+The first ten encoded seconds are retained privately as `reference.mkv`. NV12
+mode records lossless FFV1 YUV420P and timing metadata, preserving source Y/UV
+samples; RGB conversion is not a lossless claim. Repeated captures preserve wall
+time between arrivals. These pixels are not calibrated HDR display output.
+
+Legacy `--transport rgb` uses `GET /api/stream/frame`: bounded 320 × 180 RGB24
+snapshots at at most one copy per 167 ms, with dimensions/timestamp headers. It
+is retained for transport comparisons. Neither mode writes TV settings or starts
+capture when QSync is stopped. Run `uv run --no-project python
+scripts/test_hls_screen.py` for companion checks.
+
+The dashboard's Diagnostics tab shows display-driver output refresh/state, scaled video-plane size, HDMI video timing, internal decoder video, eARC/output routing and QSync capture/output rates. Output refresh is separate from content frame rate; plane size is not a panel-resolution measurement. Internal video requires a connected MAIN VDEC plane. HDMI transport and decoder details remain omitted from the dashboard pending further validation. `GET /api/status` includes a cached `diagnostics` snapshot and `sampled_unix_ms`; opening Diagnostics or selecting **Refresh diagnostics** samples the hardware. Known standby returns an empty snapshot. `GET /api/status/events` publishes the initial status and later updates. `GET /api/preview/events` publishes thumbnails while a client subscribes. Missing or stale fields remain unavailable.
 
 Video and ARC state use the shared bounded Luna query transport. Driver reads are restricted to the HDMI, decoder, sound-output and VBE status files, each limited to 64 KiB. These are read-only observations; no routing, format, capture or receiver settings are changed. Active decoder state is required before trusting audio metadata. A MAT carrier rate is not the source content's sample rate; PCM output channel counts are not the receiver's speaker layout. Atmos is labelled as TV-reported. Bit depth remains unavailable without a validated field.
+
+The **LG genre analysis** card reads `luna://com.webos.service.nnproxy/picture/get` with `{"type":"GENRE","command":"data"}` through the same bounded transport and background cycle. It displays LG's reported selection and raw Standard, Sports, Animation and Movie scores. Scores may exceed 10000 because LG combines other inputs; they are not confidence percentages. The receipt timestamp only dates the cache read: the service exposes no verified inference timestamp, so even recent replies may contain old classifications while LG AI is disabled. All-zero scores have no displayed classification. Missing or malformed replies clear the card; stale or disconnected snapshots suppress its selection and scores. Standby clears it with other diagnostics.
+
+This observation does not enable LG AI, register its native genre-change callback, start inference or change lighting. Reading the cached classification is deliberate: the native subscription path registers a callback whose ownership has not been qualified. No separate capture or model runtime is added. See [LG AI and tone-mapping research boundaries](lg-ai-research.md) for shared-capture, LUT and custom-inference considerations.
 
 ## Bonjour discovery (off by default)
 
@@ -371,7 +485,7 @@ Default behavior preserves `config.json` in a timestamped backup directory. Use 
 
 ## Diagnostics
 
-Capture skips the first three consecutive unavailable frames. A fourth unavailable frame or an explicit backend transition releases the driver and retries after 750 ms, 1.5 s, then 3 s. Thirty seconds of valid hardware frames resets this recovery budget. Invalid frame layouts or an exhausted budget pause sync; the dashboard remains available, and **Start** or **Restart** permits a manual retry. Native failures retain their backend, operation, and return code in the daemon log. Hardware initialization retries use exponential backoff capped at 16 seconds.
+Capture skips the first three consecutive unavailable frames. Outside the signal-transition hold, a fourth unavailable frame or an explicit backend restart request releases the driver and retries after 750 ms, 1.5 s, then 3 s. Thirty seconds of valid hardware frames resets this recovery budget. Invalid frame layouts or an exhausted budget pause sync; the dashboard remains available, and **Start** or **Restart** permits a manual retry. Native failures retain their backend, operation, and return code in the daemon log. Hardware initialization retries use exponential backoff capped at 16 seconds.
 
 Full deployment installs `lg-hue-sync-log.timer`, which checks `daemon.log` every minute and truncates it in place at 1 MiB (1,048,576 bytes). The timer permits temporary size overshoot between checks, discards the previous log contents, and retains no archives. It preserves the inode used by the daemon's append-only stdout/stderr, so sync does not restart. The webOS Brew boot hook restores the timer after reboot; uninstall removes it. No Rust dependency or firmware-wide logging setting changes.
 
@@ -433,3 +547,102 @@ built artifact; native TV results do not establish runtime validation of that bi
 `make pair TV_IP=<tv-ip>` now invokes the TV's Rust pairing command over SSH and
 restarts the daemon only after successful pairing. The deprecated Python wrapper is
 for host-side pairing and intentionally rejects its removed `--tv-ip` option.
+
+## Display-only controls and Shortcuts
+
+The header Display switch controls the panel separately from TV standby.
+`GET /api/display` returns `{"enabled":true}`, `false`, or `null` when unavailable.
+Use **Get Contents of URL** in Apple Shortcuts with method **POST** and no body:
+
+- `http://<tv-ip>:8088/api/display/on`
+- `http://<tv-ip>:8088/api/display/off`
+- `http://<tv-ip>:8088/api/display/toggle`
+
+Use on/off for retry-safe actions. Toggle reads the TV's actual state under a
+shared command lock, then reverses it; retrying toggle can undo the first call.
+These endpoints never send standby/power-on commands. Standby or unknown states
+are rejected. Successful responses report observed panel state, rather than
+assuming a command changed it. Display off also pauses both ambient outputs, independently of Follow TV power.
+Display on resumes an automatic pause; a manual Stop remains stopped.
+TV audio is not muted or rerouted. The display preference is not saved to QSync
+configuration. The existing API is LAN-only and unauthenticated.
+
+## Coarse tuning controls
+
+Save and Reset share the always-visible Advanced tuning heading.
+Ambient style stays expanded with three segmented profile groups and contextual
+help. Colour (Soft/Default/Vivid), Response (Slow/Default/Fast) and Spatial blending
+(Local/Balanced/Soft) are independent, giving 27 combinations. New configurations
+use the middle choices; existing configuration is preserved. Successful user
+edits autosave after one second of inactivity and after pending live requests
+finish. Polling never triggers writes. Last saved settings restore at startup.
+Colour styles, response modes and blending are independent. Selecting or resetting a
+colour style preserves current smoothing, rise/fall response, scene limit and
+spatial blending. Processing options and device trims remain global.
+Slow/Default/Fast change only those four response fields; the current values
+identify the selected response after reload. Manual response edits show Custom.
+Autosave and manual Save persist global response/blending alongside colour overrides; older override files
+remain readable, but their response fields do not override global response on
+recall. Existing fastResponse/lowStimulation HTTP preset names retain legacy
+full-profile behaviour; the dashboard uses independent response settings. Rarely used processing switches live in a closed Processing
+options disclosure. Header controls are compact pressed-state buttons with glyphs and On/Off labels.
+Follow TV power is a checkbox in Devices; Capture frame uses a camera glyph.
+Live processing/status text is shown in Diagnostics. Controls use coarse indexed
+stops while retaining exact saved/preset values until the corresponding fader
+is moved; changing another control must not round a saved preset.
+
+| Control | Stops |
+|---|---|
+| Hue / Nanoleaf output trim | 0–2.5×, 0.5× steps |
+| Brightness / saturation | 0.5×, 1×, 1.5×, 2×, 2.5× |
+| Highlights | 0–100%, 10% steps |
+| Blend | 0–50%, 5% steps; half local colour, half nearby average at maximum |
+| Gamma | 0.5, 0.6, 0.7, 0.85, 1, 1.2, 1.4, 1.7, 2; neutral in the centre |
+| Response | 5, 8, 12, 18, 25, 35, 50, 65, 80, 100%; EMA coefficient |
+| Scene limit | 4, 6, 8, 12, 16, 24, 32, 48, 64 RGB counts per 1/30 second |
+| Black gate | 0, 0.5, 1, 1.5, 2, 3, 4, 6% luminance; Strict black in the same card |
+
+Response and scene limit use more stops near subtle changes. Gamma stops are
+approximately multiplicative around neutral. Midtone lift retains its legacy
+curve and does not perform HDR correction. Haptics are optional: native switches remain browser-controlled.
+Buttons use the locally bundled MIT-licensed ios-haptics 3.3.0 package, whose
+transparent label forwards a real tap to a native switch on iOS. Android uses
+navigator.vibrate when available. There is no CDN or audio fallback. The hidden
+switch is excluded from keyboard navigation; the original button remains the
+accessible control. The native label action completes before asynchronous
+handlers can disable a button. Range-step ticks use navigator.vibrate where
+available; iOS slider-drag feedback is not implemented because a native switch
+overlay would interfere with range interaction. Physical feedback still depends on Safari/iOS and device
+settings; test on an iPhone before claiming haptic support.
+
+
+### Dashboard development (Svelte)
+
+`frontend/` is the editable Svelte 5/TypeScript source, using Tailwind 4 and a
+locally owned shadcn-svelte Button. CSS provides the glass appearance; no shader
+library is loaded. `src/web/ui.html` is generated, self-contained production
+output, retained in Git so Rust/ARM builds need no JavaScript runtime.
+
+- Install development dependencies: `bun install --cwd frontend --frozen-lockfile`.
+- Open isolated local preview: `make dashboard-preview` (localhost port 18089).
+- Validate and refresh embedded assets: `make dashboard-check` (also in `make check`).
+- After editing frontend code, run `make dashboard-build` before direct `cargo build`
+  or the ARM build. CI rejects a stale embedded bundle.
+
+The development server simulates all `/api/` responses in memory. It never
+forwards requests to the TV. Preview pairing, calibration and autosave controls
+therefore do not operate hardware or write TV configuration. The local banner
+identifies simulated data, including the illustrative frame transform. Reloading
+the page retains mock-server state; restarting the preview server resets it.
+Production assets use same-origin HTTP endpoints and contain no mock API.
+
+Settings writes are serialized; an unsent burst is collapsed to its newest
+complete snapshot. Exact preset values survive indexed fader display. Autosave
+waits for writes, then uses the existing acknowledged config transaction.
+
+Config storage remains Serde/JSON plus the shared locked read-modify-write
+helper. It now syncs the parent directory after rename. A directory-sync failure
+reports that replacement already happened but durability could not be confirmed;
+it must not imply that the old file is still present. No config-library or schema
+migration was needed. Atomic replacement and controlled crash testing remain
+different evidence from real TV power-loss validation.

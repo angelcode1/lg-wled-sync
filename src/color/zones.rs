@@ -174,7 +174,7 @@ impl FloatColor {
 
     /// Preserve the existing multiplicative HSV saturation control, not Palette's additive one.
     pub fn boost_saturation(self, boost: f32) -> Self {
-        if boost <= 1.0 {
+        if boost == 1.0 {
             return self;
         }
         let mut hsv = Hsv::from_color(self.encoded_rgb());
@@ -194,6 +194,7 @@ impl FloatColor {
     }
 }
 
+#[derive(Clone)]
 pub struct ColorProcessor {
     rise: f32,
     fall: f32,
@@ -205,6 +206,7 @@ pub struct ColorProcessor {
     max_color_step: u8,
     strict_blackout: bool,
     spatial_blend: f32,
+    room_response: bool,
 }
 
 impl ColorProcessor {
@@ -225,6 +227,7 @@ impl ColorProcessor {
             max_color_step: 12,
             strict_blackout: false,
             spatial_blend: 0.0,
+            room_response: false,
         }
     }
 
@@ -265,6 +268,13 @@ impl ColorProcessor {
         }
     }
 
+    fn for_room(&self) -> Self {
+        Self {
+            room_response: true,
+            ..self.clone()
+        }
+    }
+
     pub fn sample_weight(&self, saturation: f32) -> f32 {
         1.0 + self.saturation_boost * saturation * saturation
     }
@@ -290,7 +300,7 @@ impl ColorProcessor {
     }
 
     pub fn set_saturation_boost(&mut self, boost: f32) {
-        self.saturation_boost = boost.clamp(1.0, 3.0);
+        self.saturation_boost = boost.clamp(0.5, 3.0);
     }
 
     pub fn set_peak_weight(&mut self, weight: f32) {
@@ -310,11 +320,15 @@ impl ColorProcessor {
     }
 
     /// Shared per-colour adjustment; sampling and temporal response remain separate.
-    pub fn transform_color(&self, mut target: FloatColor) -> FloatColor {
-        if self.noise_gate_threshold > 0.0 {
-            target = target.apply_noise_gate(self.noise_gate_threshold);
+    pub fn transform_color(&self, target: FloatColor) -> FloatColor {
+        self.transform_with_gate(target, self.noise_gate_threshold)
+    }
+
+    fn transform_with_gate(&self, mut target: FloatColor, threshold: f32) -> FloatColor {
+        if threshold > 0.0 {
+            target = target.apply_noise_gate(threshold);
         }
-        if self.saturation_boost > 1.0 {
+        if self.saturation_boost != 1.0 {
             target = target.boost_saturation(self.saturation_boost);
         }
         if (self.gamma - 1.0).abs() >= 0.01 {
@@ -337,12 +351,26 @@ impl ColorProcessor {
     ) -> FloatColor {
         // Preserve 30 FPS tuning without treating a capture stall as one giant color jump.
         let elapsed = elapsed.min(Duration::from_millis(100));
-        let mut target = if self.peak_weight > 0.0 && max_luma > 0.0 {
-            mean.lerp(peak, self.peak_weight)
+        // A room bulb represents the region: sparse highlights must not turn a
+        // mostly black footprint into a bright, neutral target before black gating.
+        let peak_weight = if self.room_response && max_luma > 0.0 {
+            self.peak_weight * (mean.luminance() / max_luma).clamp(0.0, 1.0)
+        } else {
+            self.peak_weight
+        };
+        let mut target = if peak_weight > 0.0 && max_luma > 0.0 {
+            mean.lerp(peak, peak_weight)
         } else {
             mean
         };
-        target = self.transform_color(target);
+        // Require more light to leave black than to remain lit. Uniform black still stops.
+        let threshold = self.noise_gate_threshold
+            * if current == FloatColor::default() {
+                1.2
+            } else {
+                0.8
+            };
+        target = self.transform_with_gate(target, threshold);
         if self.strict_blackout && target == FloatColor::default() {
             return target;
         }
@@ -354,7 +382,37 @@ impl ColorProcessor {
             elapsed_alpha(self.rise, elapsed)
         };
         let max_step = self.max_color_step as f32 * elapsed.as_secs_f32() * 30.0;
-        limit_color_step(current, current.lerp(target, alpha), max_step)
+        let next = if self.room_response && !is_scene_cut {
+            let brightness = |c: FloatColor| c.r.max(c.g).max(c.b);
+            let from = brightness(current);
+            let to = brightness(target);
+            let base = if to < from { self.fall } else { self.rise };
+            let slow_elapsed = elapsed.mul_f32(0.6);
+            let brightness_alpha = elapsed_alpha(base, slow_elapsed);
+            let colour_alpha = elapsed_alpha(base.min(0.25), slow_elapsed);
+            let from_colour = if from > 0.0 {
+                current.scale(1.0 / from)
+            } else if to > 0.0 {
+                target.scale(1.0 / to)
+            } else {
+                FloatColor::default()
+            };
+            let to_colour = if to > 0.0 {
+                target.scale(1.0 / to)
+            } else {
+                from_colour
+            };
+            let colour = from_colour.lerp(to_colour, colour_alpha);
+            let norm = brightness(colour);
+            if norm > 0.0 {
+                colour.scale((from + (to - from) * brightness_alpha) / norm)
+            } else {
+                FloatColor::default()
+            }
+        } else {
+            current.lerp(target, alpha)
+        };
+        limit_color_step(current, next, max_step)
     }
 }
 
@@ -386,6 +444,7 @@ pub struct ZoneSampler {
     zones: Vec<LightZone>,
     smoothed_colors: Vec<FloatColor>,
     processor: ColorProcessor,
+    black_frame: super::black_frame::BlackFrameGuard,
     letterbox_detection: bool,
     active_rect: ActiveRect,
     frame_count: u64,
@@ -394,6 +453,12 @@ pub struct ZoneSampler {
 }
 
 impl ZoneSampler {
+    pub fn set_depth_influence(&mut self, influence: f32) {
+        for zone in &mut self.zones {
+            zone.set_depth_influence(influence);
+        }
+    }
+
     pub fn new(
         zones: Vec<LightZone>,
         smoothing_factor: f32,
@@ -412,6 +477,7 @@ impl ZoneSampler {
                 saturation_boost,
                 noise_gate_threshold,
             ),
+            black_frame: Default::default(),
             letterbox_detection,
             active_rect: ActiveRect::default(),
             frame_count: 0,
@@ -436,6 +502,16 @@ impl ZoneSampler {
 
     pub fn set_strict_blackout(&mut self, enabled: bool) {
         self.processor.set_strict_blackout(enabled);
+    }
+
+    pub fn set_black_frame_timing(&mut self, hold_ms: u32, fade_ms: u32) {
+        self.black_frame.configure(hold_ms, fade_ms);
+    }
+
+    pub fn reset_black_frame(&mut self) {
+        self.black_frame.reset();
+        self.smoothed_colors.fill(FloatColor::default());
+        self.last_sample = None;
     }
 
     pub fn set_hdr_tone_mapping(&mut self, enabled: bool) {
@@ -545,28 +621,17 @@ impl ZoneSampler {
             }
         }
 
-        // Require symmetry within 6 pixels to avoid false positives from dark shadows
-        let y_min = if top_bar_height >= 4
-            && (top_bar_height as i32 - bottom_bar_height as i32).abs() <= 6
-        {
-            top_bar_height as f32 / height as f32
-        } else {
-            0.0
-        };
-
-        let y_max = if bottom_bar_height >= 4
-            && (top_bar_height as i32 - bottom_bar_height as i32).abs() <= 6
-        {
-            (height - bottom_bar_height) as f32 / height as f32
-        } else {
-            1.0
-        };
+        // Thin bars can differ by a row after downscaling. Crop only paired edges.
+        let thinner_bar = top_bar_height.min(bottom_bar_height);
+        let tolerance = if thinner_bar < 4 { 1 } else { 6 };
+        if thinner_bar < 2 || top_bar_height.abs_diff(bottom_bar_height) > tolerance {
+            return ActiveRect::default();
+        }
 
         ActiveRect {
-            x_min: 0.0,
-            x_max: 1.0,
-            y_min,
-            y_max,
+            y_min: top_bar_height as f32 / height as f32,
+            y_max: (height - bottom_bar_height) as f32 / height as f32,
+            ..ActiveRect::default()
         }
     }
 
@@ -585,6 +650,13 @@ impl ZoneSampler {
             .replace(now)
             .map(|last| now.duration_since(last))
             .unwrap_or(REFERENCE_FRAME);
+        let mut output = self.smoothed_colors.clone();
+        if self
+            .black_frame
+            .apply(data, width, height, &mut output, now)
+        {
+            return (self.output_colors(output), false);
+        }
         self.frame_count += 1;
 
         // Run letterbox detector periodically (every 15 frames) or on first frame
@@ -643,8 +715,6 @@ impl ZoneSampler {
             self.frame_count > 1 && current_global_color.delta(self.last_global_color) > 0.35;
         self.last_global_color = current_global_color;
 
-        let mut results = Vec::with_capacity(self.zones.len());
-
         let act_x_min = self.active_rect.x_min;
         let act_x_range = (self.active_rect.x_max - act_x_min).max(0.1);
         let act_y_min = self.active_rect.y_min;
@@ -652,6 +722,26 @@ impl ZoneSampler {
 
         for (i, zone) in self.zones.iter().enumerate() {
             // Remap normalized coordinates to the active viewport
+            let room = zone.uses_room_sampling();
+            let (center_x, center_y) = zone
+                .hue_channel_position
+                .filter(|_| room)
+                .map(|pos| {
+                    (
+                        pos[0].clamp(-1.0, 1.0) * 0.5 + 0.5,
+                        0.5 - pos[2].clamp(-1.0, 1.0) * 0.5,
+                    )
+                })
+                .unwrap_or((
+                    (zone.x_min + zone.x_max) * 0.5,
+                    (zone.y_min + zone.y_max) * 0.5,
+                ));
+            let half_x = (center_x - zone.x_min)
+                .abs()
+                .max((zone.x_max - center_x).abs());
+            let half_y = (center_y - zone.y_min)
+                .abs()
+                .max((zone.y_max - center_y).abs());
             let mapped_x_min = act_x_min + zone.x_min * act_x_range;
             let mapped_x_max = act_x_min + zone.x_max * act_x_range;
             let mapped_y_min = act_y_min + zone.y_min * act_y_range;
@@ -662,14 +752,28 @@ impl ZoneSampler {
             let y_start = (mapped_y_min * height as f32).clamp(0.0, (height - 1) as f32) as u32;
             let y_end = (mapped_y_max * height as f32).clamp(0.0, height as f32) as u32;
 
-            let mut weighted_r: f32 = 0.0;
-            let mut weighted_g: f32 = 0.0;
-            let mut weighted_b: f32 = 0.0;
-            let mut total_weight: f32 = 0.0;
-            let mut peak_pixel = RgbColor::new(0, 0, 0);
-            let mut max_luma = 0.0f32;
+            let mut region = crate::color::sampling::RegionSample::default();
 
+            let x_weights: Vec<f32> = if room {
+                (x_start..x_end)
+                    .step_by(2)
+                    .map(|x| {
+                        let nx = ((x as f32 / width as f32 - act_x_min) / act_x_range - center_x)
+                            / half_x.max(0.001);
+                        (-2.0 * nx * nx).exp()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             for y in (y_start..y_end).step_by(2) {
+                let y_weight = if room {
+                    let ny = ((y as f32 / height as f32 - act_y_min) / act_y_range - center_y)
+                        / half_y.max(0.001);
+                    (-2.0 * ny * ny).exp()
+                } else {
+                    1.0
+                };
                 let row_offset = (y * width * 4) as usize;
                 for x in (x_start..x_end).step_by(2) {
                     let pixel_offset = row_offset + (x * 4) as usize;
@@ -689,59 +793,54 @@ impl ZoneSampler {
                         };
 
                         let pix = RgbColor::new(r, g, b);
-                        let luma = pix.luminance();
-                        if luma > max_luma {
-                            max_luma = luma;
-                            peak_pixel = pix;
-                        }
 
                         // Saturation weighting: vivid accents get higher weight so they aren't diluted by grey
                         let sat = pix.saturation();
-                        let weight = self.processor.sample_weight(sat);
+                        let spatial = if room {
+                            x_weights[((x - x_start) / 2) as usize] * y_weight
+                        } else {
+                            1.0
+                        };
+                        let weight = self.processor.sample_weight(sat) * spatial;
 
-                        weighted_r += (r as f32) * weight;
-                        weighted_g += (g as f32) * weight;
-                        weighted_b += (b as f32) * weight;
-                        total_weight += weight;
+                        region.add(pix, weight);
                     }
                 }
             }
 
-            let mean_color = if total_weight > 0.0 {
-                FloatColor::new(
-                    (weighted_r / total_weight).clamp(0.0, 255.0),
-                    (weighted_g / total_weight).clamp(0.0, 255.0),
-                    (weighted_b / total_weight).clamp(0.0, 255.0),
-                )
-            } else {
-                FloatColor::default()
-            };
+            let (mean_color, highlight, max_luma) = region.finish();
 
             let current = self.smoothed_colors[i];
-            let smoothed = self.processor.process(
+            let processor = if room {
+                self.processor.for_room()
+            } else {
+                self.processor.clone()
+            };
+            let smoothed = processor.process(
                 mean_color,
-                peak_pixel.into(),
+                highlight,
                 max_luma,
                 current,
                 is_scene_cut,
                 elapsed,
             );
             self.smoothed_colors[i] = smoothed;
-
-            results.push(smoothed);
         }
 
+        output.clone_from(&self.smoothed_colors);
+        (self.output_colors(output), is_scene_cut)
+    }
+
+    fn output_colors(&self, mut results: Vec<FloatColor>) -> Vec<(u8, RgbColor)> {
         self.processor.blend_spatial(&mut results, |i| {
             let z = &self.zones[i];
             ((z.x_min + z.x_max) * 0.5, (z.y_min + z.y_max) * 0.5)
         });
-        let results = self
-            .zones
+        self.zones
             .iter()
             .zip(results)
             .map(|(z, c)| (z.channel_id, c.to_rgb()))
-            .collect();
-        (results, is_scene_cut)
+            .collect()
     }
 
     #[allow(dead_code)]
@@ -761,11 +860,221 @@ fn limit_color_step(current: FloatColor, target: FloatColor, max_step: f32) -> F
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sparse_white_highlights_cannot_wake_a_black_room_region() {
+        let mut sample = crate::color::sampling::RegionSample::default();
+        for _ in 0..1000 {
+            sample.add(RgbColor::new(0, 0, 0), 1.0);
+        }
+        for _ in 0..20 {
+            sample.add(RgbColor::new(255, 255, 255), 1.0);
+        }
+        let (mean, highlight, max_luma) = sample.finish();
+        let mut edge = ColorProcessor::new(0.35, false, 1.1, 0.025);
+        edge.set_peak_weight(0.4);
+        edge.set_saturation_boost(1.8);
+        edge.set_hdr_tone_mapping(true);
+        edge.set_strict_blackout(true);
+        edge.set_max_color_step(12);
+        let room = edge.for_room();
+        assert!(mean.luminance() < 0.025 * 0.8);
+        assert_eq!(highlight.to_rgb(), RgbColor::new(255, 255, 255));
+        for current in [FloatColor::default(), FloatColor::new(100.0, 20.0, 0.0)] {
+            for cut in [false, true] {
+                assert_eq!(
+                    room.process(mean, highlight, max_luma, current, cut, REFERENCE_FRAME),
+                    FloatColor::default(),
+                    "sparse highlight must not defeat the regional black gate"
+                );
+            }
+        }
+        // Perimeter highlights retain their independent response.
+        assert!(
+            edge.process(
+                mean,
+                highlight,
+                max_luma,
+                FloatColor::default(),
+                false,
+                REFERENCE_FRAME
+            )
+            .luminance()
+                > 0.0
+        );
+        // A genuinely bright neutral region remains allowed to produce white.
+        let white = FloatColor::new(200.0, 200.0, 200.0);
+        let lit = room.process(
+            white,
+            white,
+            white.luminance(),
+            FloatColor::default(),
+            false,
+            REFERENCE_FRAME,
+        );
+        assert!(lit.r > 0.0 && lit.r == lit.g && lit.g == lit.b);
+    }
+
+    #[test]
+    fn room_response_is_gentler_than_edges_and_keeps_black_immediate() {
+        let mut edge = ColorProcessor::new(0.35, false, 1.0, 0.0);
+        edge.set_peak_weight(0.0);
+        edge.set_max_color_step(255);
+        edge.set_strict_blackout(true);
+        let room = edge.for_room();
+        let current = FloatColor::new(100.0, 100.0, 100.0);
+        let target = FloatColor::new(200.0, 0.0, 0.0);
+        let fast = edge.process(target, target, 1.0, current, false, REFERENCE_FRAME);
+        let gentle = room.process(target, target, 1.0, current, false, REFERENCE_FRAME);
+        assert!(gentle.r < fast.r);
+        assert!(gentle.g > fast.g);
+        let red = FloatColor::new(100.0, 0.0, 0.0);
+        let green = FloatColor::new(0.0, 100.0, 0.0);
+        let shifted = room.process(green, green, 1.0, red, false, REFERENCE_FRAME);
+        assert!((shifted.r.max(shifted.g).max(shifted.b) - 100.0).abs() < 0.001);
+        assert_eq!(
+            room.process(
+                FloatColor::default(),
+                FloatColor::default(),
+                0.0,
+                current,
+                false,
+                REFERENCE_FRAME
+            ),
+            FloatColor::default()
+        );
+    }
+
+    #[test]
+    fn black_hysteresis_requires_more_light_to_wake_than_to_remain_lit() {
+        let mut processor = ColorProcessor::new(1.0, false, 1.0, 0.02);
+        processor.set_peak_weight(0.0);
+        processor.set_strict_blackout(true);
+        let target = FloatColor::new(6.0, 6.0, 6.0);
+        assert_eq!(
+            processor.process(
+                target,
+                target,
+                0.1,
+                FloatColor::default(),
+                false,
+                REFERENCE_FRAME
+            ),
+            FloatColor::default()
+        );
+        let lit = processor.process(
+            target,
+            target,
+            0.1,
+            FloatColor::new(3.0, 3.0, 3.0),
+            false,
+            REFERENCE_FRAME,
+        );
+        assert!(lit.r > 0.0);
+    }
+
+    #[test]
+    fn single_channel_room_footprints_expand_without_moving_gradient_channels() {
+        let mut room = LightZone::from_3d_position(2, "Fixture", [0.0, 0.0, 0.0]);
+        room.hue_device_id = Some("fixture-device".into());
+        room.hue_segment_count = Some(1);
+        let mut gradient = room.clone();
+        gradient.hue_segment_count = Some(7);
+        room.set_depth_influence(0.5);
+        gradient.set_depth_influence(0.5);
+        assert!(room.uses_room_sampling());
+        assert!(!gradient.uses_room_sampling());
+        assert!(
+            (room.x_max - room.x_min - 1.5 * (gradient.x_max - gradient.x_min)).abs() < 0.00001
+        );
+        assert_eq!(room.hue_channel_position, gradient.hue_channel_position);
+        assert_eq!(room.channel_id, 2);
+        room.hue_segment_count = None;
+        assert!(!room.uses_room_sampling());
+
+        let mut corner = LightZone::from_3d_position(2, "Fixture", [-1.0, 0.0, 1.0]);
+        corner.hue_device_id = Some("fixture-device".into());
+        corner.hue_segment_count = Some(1);
+        corner.set_depth_influence(0.5);
+        let mut uniform = corner.clone();
+        uniform.hue_device_id = None;
+        let mut gaussian = ZoneSampler::new(vec![corner], 1.0, false, false, 1.0, 0.0);
+        let mut box_sample = ZoneSampler::new(vec![uniform], 1.0, false, false, 1.0, 0.0);
+        gaussian.set_peak_weight(0.0);
+        box_sample.set_peak_weight(0.0);
+        gaussian.set_max_color_step(255);
+        box_sample.set_max_color_step(255);
+        let mut pixels = vec![0u8; 64 * 64 * 4];
+        for y in 0..64 {
+            for x in 0..64 {
+                pixels[(y * 64 + x) * 4 + if x < 4 { 0 } else { 2 }] = 180;
+            }
+        }
+        let g = gaussian.sample_frame(&pixels, 64, 64, false).0[0].1;
+        let b = box_sample.sample_frame(&pixels, 64, 64, false).0[0].1;
+        assert!(
+            g.r > b.r && g.b < b.b,
+            "Gaussian must favour the true corner: {g:?} vs {b:?}"
+        );
+    }
+
+    #[test]
+    fn whole_screen_black_holds_before_strict_black_and_resets_without_stale_colours() {
+        let zone = LightZone::from_3d_position(7, "Fixture", [0.0, -1.0, 0.0]);
+        let mut sampler = ZoneSampler::new(vec![zone], 1.0, false, true, 1.0, 0.02);
+        sampler.set_strict_blackout(true);
+        sampler.set_black_frame_timing(750, 2000);
+        sampler
+            .smoothed_colors
+            .fill(FloatColor::new(80.0, 40.0, 20.0));
+        let (held, cut) = sampler.sample_frame(&[0; 64], 4, 4, false);
+        assert_eq!(held, vec![(7, RgbColor::new(80, 40, 20))]);
+        sampler.set_black_frame_timing(0, 1);
+        sampler.sample_frame(&[0; 64], 4, 4, false);
+        std::thread::sleep(Duration::from_millis(3));
+        let (faded, _) = sampler.sample_frame(&[0; 64], 4, 4, false);
+        assert_eq!(faded, vec![(7, RgbColor::new(0, 0, 0))]);
+        assert_eq!(
+            sampler.smoothed_colors,
+            vec![FloatColor::new(80.0, 40.0, 20.0)]
+        );
+        assert!(!cut);
+        assert_eq!(sampler.active_rect, ActiveRect::default());
+        sampler.reset_black_frame();
+        let (black, _) = sampler.sample_frame(&[0; 64], 4, 4, true);
+        assert_eq!(black, vec![(7, RgbColor::new(0, 0, 0))]);
+        sampler
+            .smoothed_colors
+            .fill(FloatColor::new(80.0, 40.0, 20.0));
+        sampler.set_black_frame_timing(0, 0);
+        let (disabled, _) = sampler.sample_frame(&[0; 64], 4, 4, false);
+        assert_eq!(disabled, vec![(7, RgbColor::new(0, 0, 0))]);
+    }
+
+    #[test]
+    fn live_depth_changes_sampling_without_replacing_channel_state() {
+        let zone = LightZone::from_3d_position(7, "Gradient", [0.0, -1.0, 0.0]);
+        let mut sampler = ZoneSampler::new(vec![zone], 1.0, false, false, 1.0, 0.0);
+        let mut pixels = vec![0u8; 64 * 64 * 4];
+        for y in 0..64 {
+            for x in 20..24 {
+                pixels[(y * 64 + x) * 4] = 255;
+            }
+        }
+        sampler.set_depth_influence(0.0);
+        let (off, _) = sampler.sample_frame(&pixels, 64, 64, false);
+        sampler.set_depth_influence(1.0);
+        sampler.last_sample = Some(Instant::now() - std::time::Duration::from_millis(34));
+        let (strong, _) = sampler.sample_frame(&pixels, 64, 64, false);
+        assert_eq!(off[0].1.r, 0);
+        assert!(strong[0].1.r > 0);
+        assert_eq!(sampler.zones[0].channel_id, 7);
+    }
     use super::*;
 
     #[test]
     fn test_saturation_weighting_favors_vivid_colors() {
         let zone = LightZone {
+            hue_channel_position: None,
             channel_id: 0,
             name: "Test".to_string(),
             hue_device_id: None,
@@ -830,6 +1139,38 @@ mod tests {
     }
 
     #[test]
+    fn letterbox_detection_crops_paired_thin_bars() {
+        let (width, height) = (320, 180);
+        for (top, bottom) in [
+            (6, 6),
+            (4, 3),
+            (3, 4),
+            (2, 2),
+            (4, 0),
+            (4, 1),
+            (8, 2),
+            (0, 0),
+        ] {
+            let stride = width as usize * 4;
+            let mut data = vec![0; stride * height as usize];
+            data[top * stride..(height as usize - bottom) * stride].fill(100);
+            let expected = match (top, bottom) {
+                (6, 6) | (4, 3) | (3, 4) | (2, 2) => ActiveRect {
+                    y_min: top as f32 / height as f32,
+                    y_max: (height as usize - bottom) as f32 / height as f32,
+                    ..ActiveRect::default()
+                },
+                _ => ActiveRect::default(),
+            };
+            assert_eq!(
+                ZoneSampler::detect_active_rect(&data, width, height, false),
+                expected,
+                "top={top}, bottom={bottom}"
+            );
+        }
+    }
+
+    #[test]
     fn test_noise_gate_suppresses_faint_artifacts() {
         let faint_noise = FloatColor::new(4.0, 4.0, 4.0);
         let gated = faint_noise.apply_noise_gate(0.02);
@@ -843,6 +1184,7 @@ mod tests {
     #[test]
     fn strict_blackout_does_not_leave_a_black_afterglow() {
         let zone = LightZone {
+            hue_channel_position: None,
             channel_id: 0,
             name: "Test".to_string(),
             hue_device_id: None,
@@ -1067,6 +1409,7 @@ mod tests {
     #[test]
     fn hue_sampler_retains_sub_byte_fades_between_frames() {
         let zone = LightZone {
+            hue_channel_position: None,
             channel_id: 7,
             name: "Test".into(),
             hue_device_id: None,
@@ -1101,7 +1444,7 @@ mod tests {
             FloatColor::new(1.0, 1.001, 0.999),
         ];
         for color in colors {
-            for boost in [1.0_f32, 1.5, 2.5, 3.0] {
+            for boost in [0.5_f32, 1.0, 1.5, 2.5, 3.0] {
                 let max = color.r.max(color.g).max(color.b);
                 let min = color.r.min(color.g).min(color.b);
                 let factor = if max > min {
@@ -1111,6 +1454,12 @@ mod tests {
                 };
                 let expected = [color.r, color.g, color.b].map(|c| max - (max - c) * factor);
                 let actual = color.boost_saturation(boost);
+                let mut processor = ColorProcessor::new(1.0, false, 1.0, 0.0);
+                processor.set_saturation_boost(boost);
+                let transformed = processor.transform_color(color);
+                assert!((transformed.r - actual.r).abs() < 0.001);
+                assert!((transformed.g - actual.g).abs() < 0.001);
+                assert!((transformed.b - actual.b).abs() < 0.001);
                 for (value, expected) in [actual.r, actual.g, actual.b].into_iter().zip(expected) {
                     assert!((value - expected).abs() < 0.001, "{color:?}, boost={boost}");
                     assert!((0.0..=255.0).contains(&value));

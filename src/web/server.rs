@@ -7,10 +7,14 @@ use crate::{
     hue, nanoleaf,
 };
 use axum::{
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
-    response::{Html, IntoResponse, Response},
+    response::{
+        sse::{Event, KeepAlive, Sse},
+        Html, IntoResponse, Response,
+    },
     routing::get,
+    serve::ListenerExt,
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -45,35 +49,47 @@ pub struct LiveSettings {
     #[schema(minimum = 0.5, maximum = 2.5)]
     pub brightness_multiplier: f32,
     #[serde(default = "default_output_trim")]
-    #[schema(minimum = 0.25, maximum = 2, default = 1.0)]
+    #[schema(minimum = 0, maximum = 2.5, default = 1.0)]
     pub hue_output_brightness: f32,
     #[serde(default = "default_output_trim")]
-    #[schema(minimum = 0.25, maximum = 2, default = 1.0)]
+    #[schema(minimum = 0, maximum = 2.5, default = 1.0)]
     pub nanoleaf_output_brightness: f32,
-    #[schema(minimum = 1, maximum = 2.5)]
+    #[schema(minimum = 0.5, maximum = 2.5)]
     pub saturation_boost: f32,
-    #[schema(minimum = 0, maximum = 0.8)]
+    #[schema(minimum = 0, maximum = 1)]
     pub peak_weight: f32,
     /// Nearby-zone gradient blending, 0 (off) to 0.5.
     #[serde(default)]
     #[schema(minimum = 0, maximum = 0.5, default = 0.0)]
     pub spatial_blend: f32,
-    #[schema(minimum = 0.8, maximum = 2)]
+    /// Bounded Hue footprint expansion, independent of neighbour blending.
+    #[serde(default = "crate::config::default_depth_influence")]
+    #[schema(minimum = 0, maximum = 1, default = 0.5)]
+    pub depth_influence: f32,
+    #[schema(minimum = 0.5, maximum = 2)]
     pub gamma: f32,
     #[schema(minimum = 0, maximum = 0.06)]
     pub noise_gate_threshold: f32,
     #[serde(default = "default_smoothing_factor")]
-    #[schema(minimum = 0.05, maximum = 0.8, default = 0.35)]
+    #[schema(minimum = 0.05, maximum = 1, default = 0.35)]
     pub smoothing_factor: f32,
     #[serde(default = "default_smoothing_factor")]
-    #[schema(minimum = 0.05, maximum = 0.8, default = 0.35)]
+    #[schema(minimum = 0.05, maximum = 1, default = 0.35)]
     pub rise_smoothing_factor: f32,
     #[serde(default = "default_smoothing_factor")]
-    #[schema(minimum = 0.05, maximum = 0.8, default = 0.35)]
+    #[schema(minimum = 0.05, maximum = 1, default = 0.35)]
     pub fall_smoothing_factor: f32,
     #[serde(default)]
     #[schema(default = false)]
     pub strict_blackout: bool,
+    /// Hold the last colours during a whole-screen black interruption.
+    #[serde(default = "crate::config::default_black_frame_hold_ms")]
+    #[schema(minimum = 0, maximum = 5000, default = 750)]
+    pub black_frame_hold_ms: u32,
+    /// Fade to black after the hold; both durations zero disables protection.
+    #[serde(default = "crate::config::default_black_frame_fade_ms")]
+    #[schema(minimum = 0, maximum = 10000, default = 2000)]
+    pub black_frame_fade_ms: u32,
     pub use_xy_gamut: bool,
     pub letterbox_detection: bool,
     pub hdr_tone_mapping: bool,
@@ -112,32 +128,33 @@ impl LiveSettings {
             (
                 "hue_output_brightness",
                 self.hue_output_brightness,
-                0.25,
-                2.0,
+                0.0,
+                2.5,
             ),
             (
                 "nanoleaf_output_brightness",
                 self.nanoleaf_output_brightness,
-                0.25,
-                2.0,
+                0.0,
+                2.5,
             ),
-            ("saturation_boost", self.saturation_boost, 1.0, 2.5),
-            ("peak_weight", self.peak_weight, 0.0, 0.8),
+            ("saturation_boost", self.saturation_boost, 0.5, 2.5),
+            ("peak_weight", self.peak_weight, 0.0, 1.0),
             ("spatial_blend", self.spatial_blend, 0.0, 0.5),
-            ("gamma", self.gamma, 0.8, 2.0),
+            ("depth_influence", self.depth_influence, 0.0, 1.0),
+            ("gamma", self.gamma, 0.5, 2.0),
             ("noise_gate_threshold", self.noise_gate_threshold, 0.0, 0.06),
-            ("smoothing_factor", self.smoothing_factor, 0.05, 0.8),
+            ("smoothing_factor", self.smoothing_factor, 0.05, 1.0),
             (
                 "rise_smoothing_factor",
                 self.rise_smoothing_factor,
                 0.05,
-                0.8,
+                1.0,
             ),
             (
                 "fall_smoothing_factor",
                 self.fall_smoothing_factor,
                 0.05,
-                0.8,
+                1.0,
             ),
         ];
         for (name, value, min, max) in ranges {
@@ -146,6 +163,11 @@ impl LiveSettings {
                     "{name} must be between {min} and {max}"
                 )));
             }
+        }
+        if self.black_frame_hold_ms > 5000 || self.black_frame_fade_ms > 10000 {
+            return Err(ApiError::BadRequest(
+                "black_frame_hold_ms must be between 0 and 5000; black_frame_fade_ms must be between 0 and 10000".to_string(),
+            ));
         }
         if !(4..=64).contains(&self.max_color_step) {
             return Err(ApiError::BadRequest(
@@ -181,21 +203,14 @@ impl PresetTuning {
         }
     }
 
+    // Response fields stay readable in older saved files; colour recall uses global response.
     fn apply(&self, settings: &mut LiveSettings) {
         settings.brightness_multiplier = self.brightness_multiplier;
         settings.saturation_boost = self.saturation_boost;
         settings.peak_weight = self.peak_weight;
-        settings.spatial_blend = self.spatial_blend;
         settings.gamma = self.gamma;
         settings.noise_gate_threshold = self.noise_gate_threshold;
-        settings.smoothing_factor = self.smoothing_factor;
-        settings.rise_smoothing_factor = self.rise_smoothing_factor;
-        settings.fall_smoothing_factor = self.fall_smoothing_factor;
         settings.strict_blackout = self.strict_blackout;
-        settings.max_color_step = self.max_color_step;
-        settings.use_xy_gamut = self.use_xy_gamut;
-        settings.letterbox_detection = self.letterbox_detection;
-        settings.hdr_tone_mapping = self.hdr_tone_mapping;
     }
 }
 
@@ -211,11 +226,14 @@ struct Preset {
     strict_blackout: bool,
     max_color_step: u8,
     spatial_blend: f32,
+    preserve_response: bool,
 }
 
 impl Preset {
     fn named(name: &str) -> Result<Self, ApiError> {
         let values = match name {
+            "softColor" => (0.85, 0.75, 0.1, 0.95, 0.02, 0.35, 0.35, 0.35, false, 12),
+            "vividColor" => (1.1, 1.8, 0.4, 1.1, 0.025, 0.35, 0.35, 0.35, true, 12),
             "neutral" => (1.0, 1.0, 0.15, 1.0, 0.02, 0.35, 0.35, 0.35, false, 12),
             "highChroma" => (1.05, 1.65, 0.25, 1.0, 0.015, 0.4, 0.35, 0.4, false, 12),
             "neonContrast" => (1.0, 2.0, 0.45, 1.15, 0.035, 0.55, 0.45, 0.7, true, 10),
@@ -225,6 +243,7 @@ impl Preset {
             _ => return Err(ApiError::BadRequest(format!("Unknown preset: {name}"))),
         };
         Ok(Self {
+            preserve_response: !matches!(name, "fastResponse" | "lowStimulation"),
             brightness: values.0,
             saturation: values.1,
             peak: values.2,
@@ -236,7 +255,7 @@ impl Preset {
             strict_blackout: values.8,
             max_color_step: values.9,
             spatial_blend: match name {
-                "neutral" | "fastResponse" => 0.0,
+                "softColor" | "neutral" | "vividColor" | "fastResponse" => 0.0,
                 "highChroma" => 0.15,
                 "neonContrast" => 0.08,
                 "darkSceneDetail" => 0.1,
@@ -252,15 +271,19 @@ impl Preset {
         settings.peak_weight = self.peak;
         settings.gamma = self.gamma;
         settings.noise_gate_threshold = self.black_gate;
-        settings.smoothing_factor = self.smoothing;
-        settings.rise_smoothing_factor = self.rise;
-        settings.fall_smoothing_factor = self.fall;
+        if !self.preserve_response {
+            settings.smoothing_factor = self.smoothing;
+            settings.rise_smoothing_factor = self.rise;
+            settings.fall_smoothing_factor = self.fall;
+            settings.max_color_step = self.max_color_step;
+            settings.spatial_blend = self.spatial_blend;
+        }
         settings.strict_blackout = self.strict_blackout;
-        settings.max_color_step = self.max_color_step;
-        settings.spatial_blend = self.spatial_blend;
-        settings.use_xy_gamut = false;
-        settings.letterbox_detection = true;
-        settings.hdr_tone_mapping = true;
+        if !self.preserve_response {
+            settings.use_xy_gamut = false;
+            settings.letterbox_detection = true;
+            settings.hdr_tone_mapping = true;
+        }
     }
 }
 
@@ -319,7 +342,7 @@ pub enum SyncState {
     UnsupportedSource,
 }
 
-#[derive(Debug, Clone, Serialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
 struct SyncStatus {
     requested_running: bool,
     pipeline_state: SyncState,
@@ -337,12 +360,22 @@ impl SyncStatus {
 }
 
 pub struct SharedState {
+    display_control: Mutex<()>,
+    display_observed_at: std::sync::Mutex<Option<std::time::Instant>>,
+    pub display_off: AtomicBool,
     active_preset: RwLock<Option<String>>,
     saved_presets: RwLock<BTreeMap<String, PresetTuning>>,
     pub preview: PreviewState,
+    pub stream_frames: PreviewState,
+    pub nv12_stream: Arc<crate::frame_stream::Nv12Stream>,
+    pub nv12_supported: AtomicBool,
     preview_render_gate: Arc<Semaphore>,
     preview_render_started: std::sync::Mutex<Option<std::time::Instant>>,
     diagnostics: RwLock<Diagnostics>,
+    diagnostics_sample: Mutex<()>,
+    pub video_status: RwLock<Option<Arc<serde_json::Value>>>,
+    status_changed: watch::Sender<()>,
+    status_shutdown: CancellationToken,
     sync_status: RwLock<SyncStatus>,
     command_tx: mpsc::Sender<ControlCommand>,
     /// Capture polling ceiling, not the media frame rate.
@@ -383,12 +416,22 @@ impl SharedState {
         command_tx: mpsc::Sender<ControlCommand>,
     ) -> Self {
         Self {
+            display_control: Mutex::new(()),
+            display_observed_at: std::sync::Mutex::new(None),
+            display_off: AtomicBool::new(false),
             active_preset: RwLock::new(None),
             saved_presets: RwLock::new(BTreeMap::new()),
             preview: PreviewState::default(),
+            stream_frames: PreviewState::stream(),
+            nv12_stream: Arc::new(crate::frame_stream::Nv12Stream::default()),
+            nv12_supported: AtomicBool::new(false),
             preview_render_gate: Arc::new(Semaphore::new(1)),
             preview_render_started: std::sync::Mutex::new(None),
             diagnostics: RwLock::new(Diagnostics::default()),
+            diagnostics_sample: Mutex::new(()),
+            video_status: RwLock::new(None),
+            status_changed: watch::channel(()).0,
+            status_shutdown: CancellationToken::new(),
             sync_status: RwLock::new(SyncStatus {
                 requested_running: true,
                 pipeline_state: SyncState::Starting,
@@ -459,6 +502,7 @@ impl SharedState {
 
     pub fn mark_presets_saved(&self, saved: BTreeMap<String, PresetTuning>) {
         *self.saved_presets.write().unwrap() = saved;
+        self.publish_status();
     }
 
     fn preset_modified(&self) -> bool {
@@ -467,8 +511,12 @@ impl SharedState {
         };
         let saved = self.saved_presets.read().unwrap().get(&name).cloned();
         let reference = saved.or_else(|| self.factory_tuning(&name).ok());
-        let current = PresetTuning::capture(&self.current_settings.read().unwrap());
-        reference.is_some_and(|reference| reference != current)
+        let current = self.current_settings.read().unwrap().clone();
+        reference.is_some_and(|reference| {
+            let mut recalled = current.clone();
+            reference.apply(&mut recalled);
+            PresetTuning::capture(&recalled) != PresetTuning::capture(&current)
+        })
     }
 
     async fn select_preset(&self, name: String, reset: bool) -> Result<(), ApiError> {
@@ -486,11 +534,15 @@ impl SharedState {
         }
         self.apply_settings_locked(settings).await?;
         *self.active_preset.write().unwrap() = Some(name);
+        self.publish_status();
         Ok(())
     }
 
     pub fn set_fps(&self, fps: f32) {
-        self.fps_x100.store((fps * 100.0) as u32, Ordering::Relaxed);
+        let value = (fps * 100.0) as u32;
+        if self.fps_x100.swap(value, Ordering::Relaxed) != value {
+            self.publish_status();
+        }
     }
 
     pub fn get_fps(&self) -> f32 {
@@ -500,34 +552,63 @@ impl SharedState {
     pub fn set_light_update_fps(&self, fps: f32) {
         self.light_updates_x100
             .store((fps * 100.0) as u32, Ordering::Relaxed);
+        self.publish_status();
+    }
+
+    fn publish_status(&self) {
+        if self.status_changed.receiver_count() > 0 {
+            self.status_changed.send_replace(());
+        }
     }
 
     pub fn light_update_fps(&self) -> f32 {
         self.light_updates_x100.load(Ordering::Relaxed) as f32 / 100.0
     }
 
+    /// Cached events cannot override a newer display command or an in-flight control request.
+    pub fn observe_display_power(&self, enabled: bool, received_at: std::time::Instant) {
+        let Ok(_guard) = self.display_control.try_lock() else {
+            return;
+        };
+        let mut observed_at = self.display_observed_at.lock().unwrap();
+        if observed_at.is_some_and(|previous| received_at <= previous) {
+            return;
+        }
+        self.display_off.store(!enabled, Ordering::Relaxed);
+        *observed_at = Some(received_at);
+        self.publish_status();
+    }
+
     pub fn set_tv_power_state(&self, active: Option<bool>) {
-        self.tv_power_state.store(
-            match active {
-                Some(true) => 1,
-                Some(false) => 2,
-                None => 0,
-            },
-            Ordering::Relaxed,
-        );
+        let value = match active {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 0,
+        };
+        if self.tv_power_state.swap(value, Ordering::Relaxed) != value {
+            self.publish_status();
+        }
     }
 
     pub fn set_sync_state(&self, state: SyncState, error: Option<String>) {
         if state != SyncState::Running {
             self.preview.clear();
+            self.stream_frames.clear();
+            self.nv12_stream.clear();
         }
         let mut status = self.sync_status.write().unwrap();
+        if status.pipeline_state == state && status.last_error == error {
+            return;
+        }
         status.pipeline_state = state;
         status.last_error = error;
+        drop(status);
+        self.publish_status();
     }
 
     pub fn set_requested_running(&self, requested: bool) {
         self.sync_status.write().unwrap().requested_running = requested;
+        self.publish_status();
     }
 
     async fn send_command(&self, command: ControlCommand) -> Result<(), ApiError> {
@@ -543,6 +624,8 @@ impl SharedState {
             _ => {}
         }
         permit.send(command);
+        drop(status);
+        self.publish_status();
         Ok(())
     }
 
@@ -569,6 +652,7 @@ impl SharedState {
             .map_err(|_| ApiError::SetupFailed("sync controller is unavailable".to_string()))?;
         *self.current_settings.write().unwrap() = settings.clone();
         permit.send(ControlCommand::ApplySettings(settings));
+        self.publish_status();
         Ok(())
     }
 }
@@ -582,6 +666,8 @@ struct AppState {
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
 struct StatusResponse {
+    version: &'static str,
+    settings_patch_supported: bool,
     active_preset: Option<String>,
     preset_modified: bool,
     diagnostics: Diagnostics,
@@ -607,10 +693,46 @@ struct StatusResponse {
     playback_class: &'static str,
     capture_resolution: String,
     settings: LiveSettings,
+    display_enabled: Option<bool>,
+    visualization_modes: VisualizationModes,
     nanoleaf_colors: Vec<RgbColor>,
     hue_colors: Vec<(u8, RgbColor)>,
     hue_zones: Vec<LightZone>,
     calibration_pattern: Option<&'static str>,
+}
+
+type ResponseTuning = (f32, f32, f32, u8);
+const RESPONSE_MODES: [(&str, ResponseTuning); 3] = [
+    ("slow", (0.2, 0.18, 0.22, 6)),
+    ("default", (0.35, 0.35, 0.35, 12)),
+    ("fast", (0.65, 0.65, 0.7, 14)),
+];
+const BLEND_MODES: [(&str, f32); 3] = [("local", 0.0), ("balanced", 0.15), ("soft", 0.3)];
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+struct VisualizationModes {
+    response: Option<&'static str>,
+    spatial_blend: Option<&'static str>,
+}
+
+impl VisualizationModes {
+    fn from_settings(settings: &LiveSettings) -> Self {
+        let near = |a: f32, b: f32| (a - b).abs() < 0.00001;
+        Self {
+            response: RESPONSE_MODES
+                .iter()
+                .find_map(|&(name, (smooth, rise, fall, step))| {
+                    (near(settings.smoothing_factor, smooth)
+                        && near(settings.rise_smoothing_factor, rise)
+                        && near(settings.fall_smoothing_factor, fall)
+                        && settings.max_color_step == step)
+                        .then_some(name)
+                }),
+            spatial_blend: BLEND_MODES
+                .iter()
+                .find_map(|&(name, blend)| near(settings.spatial_blend, blend).then_some(name)),
+        }
+    }
 }
 
 #[derive(Serialize, ToSchema)]
@@ -685,32 +807,24 @@ pub async fn start_web_server(
     };
     let app = build_router(app_state)?;
     let tracker = TaskTracker::new();
+    let status_shutdown = shared.status_shutdown.clone();
     tracker.spawn(super::bonjour::manage(
         listener.local_addr()?.port(),
         bonjour_rx,
         shutdown.clone(),
     ));
-    let diagnostics_shutdown = shutdown.clone();
     tracker.spawn(async move {
-        loop {
-            let snapshot = if shared.tv_power_state.load(Ordering::Relaxed) == 2 {
-                Diagnostics::default()
-            } else {
-                tokio::select! {
-                    _ = diagnostics_shutdown.cancelled() => break,
-                    snapshot = diagnostics::collect() => snapshot,
-                }
-            };
-            *shared.diagnostics.write().unwrap() = snapshot;
-            tokio::select! {
-                _ = diagnostics_shutdown.cancelled() => break,
-                _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+        let listener = listener.tap_io(|socket| {
+            // Deliver interactive replies and frame boundaries without Nagle batching.
+            if let Err(error) = socket.set_nodelay(true) {
+                tracing::debug!("Could not disable HTTP socket batching: {error}");
             }
-        }
-    });
-    tracker.spawn(async move {
+        });
         if let Err(error) = axum::serve(listener, app)
-            .with_graceful_shutdown(shutdown.cancelled_owned())
+            .with_graceful_shutdown(async move {
+                shutdown.cancelled().await;
+                status_shutdown.cancel();
+            })
             .await
         {
             error!("Web control server failed: {}", error);
@@ -720,16 +834,52 @@ pub async fn start_web_server(
     Ok(tracker)
 }
 
+impl SharedState {
+    pub(crate) fn start_mqtt(
+        self: &Arc<Self>,
+        config: super::mqtt::MqttConfig,
+        shutdown: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let shared = self.clone();
+        tokio::spawn(super::mqtt::publish(
+            config,
+            self.status_changed.subscribe(),
+            move || {
+                let sync = shared.sync_status.read().unwrap();
+                let diagnostics = shared.diagnostics.read().unwrap();
+                serde_json::json!({
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "pipeline_state": sync.pipeline_state,
+                    "requested_running": sync.requested_running,
+                    "hue_connected": shared.hue_connected.load(Ordering::Relaxed),
+                    "nanoleaf_connected": shared.nanoleaf_connected.load(Ordering::Relaxed),
+                    "diagnostics": &*diagnostics,
+                })
+            },
+            shutdown,
+        ))
+    }
+}
+
 fn build_router(state: AppState) -> anyhow::Result<Router> {
     let (router, mut document) = OpenApiRouter::<AppState>::new()
         .routes(routes!(status))
+        .routes(routes!(status_events))
+        .routes(routes!(sample_diagnostics))
+        .routes(routes!(display_status))
+        .routes(routes!(display_control))
         .routes(routes!(preview_frame))
+        .routes(routes!(preview_events))
+        .routes(routes!(stream_frame))
+        .routes(routes!(nv12_stream))
         .routes(routes!(preview_render))
         .routes(routes!(set_bonjour))
         .routes(routes!(start))
         .routes(routes!(stop))
         .routes(routes!(toggle))
         .routes(routes!(settings))
+        .routes(routes!(patch_settings))
+        .routes(routes!(set_visualization_mode))
         .routes(routes!(apply_preset))
         .routes(routes!(reset_preset))
         .routes(routes!(update_nanoleaf_alignment))
@@ -750,6 +900,63 @@ fn build_router(state: AppState) -> anyhow::Result<Router> {
         .route("/api/outputs", get(outputs))
         .route("/", get(root))
         .route("/index.html", get(root))
+        .route(
+            "/manifest.webmanifest",
+            get(|| async {
+                embedded_asset(
+                    "application/manifest+json",
+                    include_bytes!("../../frontend/public/manifest.webmanifest"),
+                )
+            }),
+        )
+        .route(
+            "/favicon.svg",
+            get(|| async {
+                embedded_asset(
+                    "image/svg+xml",
+                    include_bytes!("../../frontend/public/favicon.svg"),
+                )
+            }),
+        )
+        .route(
+            "/icon-192.png",
+            get(|| async {
+                embedded_asset(
+                    "image/png",
+                    include_bytes!("../../frontend/public/icon-192.png"),
+                )
+            }),
+        )
+        .route(
+            "/icon-512.png",
+            get(|| async {
+                embedded_asset(
+                    "image/png",
+                    include_bytes!("../../frontend/public/icon-512.png"),
+                )
+            }),
+        )
+        .route(
+            "/apple-touch-icon.png",
+            get(|| async {
+                embedded_asset(
+                    "image/png",
+                    include_bytes!("../../frontend/public/apple-touch-icon.png"),
+                )
+            }),
+        )
+        .route(
+            "/assets/ios-haptics-3.3.0.js",
+            get(|| async {
+                (
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        "text/javascript; charset=utf-8",
+                    )],
+                    include_str!("vendor/ios-haptics-3.3.0.js"),
+                )
+            }),
+        )
         .route("/capture-patterns", get(capture_patterns))
         .route(
             "/openapi.json",
@@ -766,6 +973,16 @@ fn build_router(state: AppState) -> anyhow::Result<Router> {
 
 async fn root() -> Html<&'static str> {
     Html(EMBEDDED_UI_HTML)
+}
+
+fn embedded_asset(content_type: &'static str, bytes: &'static [u8]) -> impl IntoResponse {
+    (
+        [
+            (axum::http::header::CONTENT_TYPE, content_type),
+            (axum::http::header::CACHE_CONTROL, "no-cache"),
+        ],
+        bytes,
+    )
 }
 
 async fn capture_patterns() -> Html<&'static str> {
@@ -818,6 +1035,153 @@ async fn preview_frame(State(state): State<AppState>) -> Response {
             },
         ),
     }
+}
+
+/// Publish small HDMI thumbnails while a preview subscriber is connected.
+#[utoipa::path(get, path = "/api/preview/events", tag = "LG Hue Sync",
+    responses((status = 200, description = "Server-sent preview thumbnails", content_type = "text/event-stream")))]
+async fn preview_events(State(state): State<AppState>) -> impl IntoResponse {
+    let receiver = state.shared.preview.subscribe();
+    let shutdown = state.shared.status_shutdown.clone();
+    let stream =
+        futures_util::stream::unfold((receiver, shutdown), |(mut frames, shutdown)| async move {
+            tokio::select! {
+                _ = shutdown.cancelled() => None,
+                result = frames.changed() => {
+                    result.ok()?;
+                    let frame = frames.borrow_and_update().clone();
+                    Some((Event::default().json_data(frame.as_deref()), (frames, shutdown)))
+                }
+            }
+        });
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+/// Export RGB pixels from the existing capture; encode on the companion host.
+#[utoipa::path(
+    get, path = "/api/stream/frame", tag = "LG Hue Sync",
+    responses(
+        (status = 200, description = "RGB24 pixels, at most 320 by 180; X-Frame-Width, X-Frame-Height and X-Captured-Unix-Ms headers", body = Vec<u8>, content_type = "application/octet-stream"),
+        (status = 202, description = "Waiting for a captured frame", body = ErrorResponse),
+        (status = 409, description = "HDMI hardware capture is not running", body = ErrorResponse)
+    )
+)]
+async fn stream_frame(State(state): State<AppState>) -> Response {
+    let shared = &state.shared;
+    if shared.sync_status.read().unwrap().pipeline_state != SyncState::Running
+        || !shared.capture_hardware.load(Ordering::Relaxed)
+    {
+        shared.stream_frames.clear();
+        return preview_response(
+            StatusCode::CONFLICT,
+            ErrorResponse {
+                error: "Streaming requires HDMI playback with screen sync running.".into(),
+            },
+        );
+    }
+    match shared.stream_frames.request() {
+        Some(frame) => (
+            [
+                ("content-type", "application/octet-stream".to_owned()),
+                ("cache-control", "no-store".to_owned()),
+                ("x-frame-width", frame.width.to_string()),
+                ("x-frame-height", frame.height.to_string()),
+                ("x-captured-unix-ms", frame.captured_unix_ms.to_string()),
+            ],
+            frame.rgb,
+        )
+            .into_response(),
+        None => preview_response(
+            StatusCode::ACCEPTED,
+            ErrorResponse {
+                error: "Waiting for a captured frame.".into(),
+            },
+        ),
+    }
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+struct Nv12Query {
+    /// Independent export ceiling, 1 to 15 FPS; defaults to 10.
+    fps: Option<u32>,
+}
+
+/// Persistent length-prefixed NV12 frames; never acquires another capture owner.
+#[utoipa::path(
+    get, path = "/api/stream/nv12", tag = "LG Hue Sync",
+    params(Nv12Query),
+    responses(
+        (status = 200, description = "Length-prefixed JSON metadata followed by NV12 planes; bounded latest-frame stream", body = Vec<u8>, content_type = "application/x-qsync-nv12"),
+        (status = 400, description = "Export rate must be between 1 and 15 FPS"),
+        (status = 409, description = "HDMI capture is not running"),
+        (status = 429, description = "Another NV12 receiver owns the stream"),
+        (status = 501, description = "Current capture backend does not export NV12")
+    )
+)]
+async fn nv12_stream(State(state): State<AppState>, Query(query): Query<Nv12Query>) -> Response {
+    struct PacketOwner(Arc<Vec<u8>>);
+    impl AsRef<[u8]> for PacketOwner {
+        fn as_ref(&self) -> &[u8] {
+            self.0.as_slice()
+        }
+    }
+    let shared = state.shared;
+    let fps = query.fps.unwrap_or(10);
+    if !(1..=15).contains(&fps) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Export rate must be between 1 and 15 FPS.",
+        )
+            .into_response();
+    }
+    if shared.sync_status.read().unwrap().pipeline_state != SyncState::Running
+        || !shared.capture_hardware.load(Ordering::Relaxed)
+    {
+        return (
+            StatusCode::CONFLICT,
+            "HDMI hardware capture is not running.",
+        )
+            .into_response();
+    }
+    if !shared.nv12_supported.load(Ordering::Relaxed) {
+        return (
+            StatusCode::NOT_IMPLEMENTED,
+            "Current capture backend does not export NV12.",
+        )
+            .into_response();
+    }
+    let Ok((receiver, lease)) = shared.nv12_stream.subscribe(fps) else {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Another receiver owns the NV12 stream.",
+        )
+            .into_response();
+    };
+    let stream =
+        futures_util::stream::unfold((receiver, lease), |(mut receiver, lease)| async move {
+            lease.renew();
+            if !matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(2), receiver.changed()).await,
+                Ok(Ok(()))
+            ) {
+                return None;
+            }
+            let packet = receiver.borrow_and_update().clone()?;
+            Some((
+                Ok::<_, std::convert::Infallible>(axum::body::Bytes::from_owner(PacketOwner(
+                    packet,
+                ))),
+                (receiver, lease),
+            ))
+        });
+    (
+        [
+            ("content-type", "application/x-qsync-nv12"),
+            ("cache-control", "no-store"),
+        ],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response()
 }
 
 /// Render static colour adjustments without applying settings or touching devices.
@@ -895,10 +1259,17 @@ async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
     let bonjour_enabled = *state.bonjour.lock().await.borrow();
     let active_preset = shared.active_preset.read().unwrap().clone();
     let preset_modified = shared.preset_modified();
+    let settings = shared.current_settings.read().unwrap().clone();
     Json(StatusResponse {
+        version: env!("CARGO_PKG_VERSION"),
+        settings_patch_supported: true,
         active_preset,
         preset_modified,
-        diagnostics: shared.diagnostics.read().unwrap().clone(),
+        diagnostics: if shared.tv_power_state.load(Ordering::Relaxed) == 2 {
+            Diagnostics::default()
+        } else {
+            shared.diagnostics.read().unwrap().clone()
+        },
         bonjour_enabled,
         is_syncing: sync.pipeline_state == SyncState::Running,
         sync,
@@ -928,7 +1299,17 @@ async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
             _ => "unknown",
         },
         capture_resolution: shared.capture_resolution.read().unwrap().clone(),
-        settings: shared.current_settings.read().unwrap().clone(),
+        visualization_modes: VisualizationModes::from_settings(&settings),
+        settings,
+        display_enabled: if shared.tv_power_state.load(Ordering::Relaxed) == 2 {
+            None
+        } else {
+            shared
+                .display_observed_at
+                .lock()
+                .unwrap()
+                .map(|_| !shared.display_off.load(Ordering::Relaxed))
+        },
         nanoleaf_colors: shared.live_nanoleaf_colors.read().unwrap().clone(),
         hue_colors: shared.live_hue_colors.read().unwrap().clone(),
         hue_zones: shared.hue_zones.read().unwrap().clone(),
@@ -953,6 +1334,52 @@ async fn outputs(State(state): State<AppState>) -> Json<serde_json::Value> {
             {"type":"nanoleaf", "active":shared.nanoleaf_connected.load(Ordering::Relaxed)}
         ]
     }))
+}
+
+/// Send the current status and subsequent changes over one LAN connection.
+#[utoipa::path(get, path = "/api/status/events", tag = "LG Hue Sync",
+    responses((status = 200, description = "Server-sent status snapshots", content_type = "text/event-stream")))]
+async fn status_events(State(state): State<AppState>) -> impl IntoResponse {
+    let changes = state.shared.status_changed.subscribe();
+    let stream = futures_util::stream::unfold(
+        (state, changes, true),
+        |(state, mut changes, first)| async move {
+            if state.shared.status_shutdown.is_cancelled() {
+                return None;
+            }
+            if !first {
+                tokio::select! {
+                    _ = state.shared.status_shutdown.cancelled() => return None,
+                    result = changes.changed() => result.ok()?,
+                };
+            }
+            let Json(snapshot) = status(State(state.clone())).await;
+            Some((
+                Event::default().json_data(snapshot),
+                (state, changes, false),
+            ))
+        },
+    );
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+/// Sample extended diagnostics on request and publish the result to subscribers.
+#[utoipa::path(post, path = "/api/diagnostics/sample", tag = "LG Hue Sync",
+    responses((status = 200, body = Diagnostics)))]
+async fn sample_diagnostics(State(state): State<AppState>) -> Json<Diagnostics> {
+    let shared = &state.shared;
+    let Ok(_sample) = shared.diagnostics_sample.try_lock() else {
+        return Json(shared.diagnostics.read().unwrap().clone());
+    };
+    let video = shared.video_status.read().unwrap().clone();
+    let snapshot = if shared.tv_power_state.load(Ordering::Relaxed) == 2 {
+        Diagnostics::default()
+    } else {
+        diagnostics::collect(video).await
+    };
+    *shared.diagnostics.write().unwrap() = snapshot.clone();
+    shared.publish_status();
+    Json(snapshot)
 }
 
 /// Save and apply the Bonjour discovery preference without restarting the daemon.
@@ -993,7 +1420,73 @@ async fn set_bonjour(
     sender.send(enabled).map_err(|_| {
         ApiError::SetupFailed("discovery controller stopped after saving".to_string())
     })?;
+    state.shared.publish_status();
     Ok(Json(request))
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+struct DisplayState {
+    /// Actual panel state; null means standby or an unrecognized state.
+    enabled: Option<bool>,
+}
+
+/// Read the panel state separately from TV standby.
+#[utoipa::path(get, path = "/api/display", tag = "LG Hue Sync",
+    responses((status = 200, body = DisplayState), (status = 502, body = ErrorResponse)))]
+async fn display_status(State(state): State<AppState>) -> Result<Json<DisplayState>, ApiError> {
+    let _guard = state.shared.display_control.lock().await;
+    let enabled = crate::tv_power::display_enabled()
+        .await
+        .map_err(|error| ApiError::SetupFailed(error.to_string()))?;
+    if let Some(enabled) = enabled {
+        state.shared.display_off.store(!enabled, Ordering::Relaxed);
+        *state.shared.display_observed_at.lock().unwrap() = Some(std::time::Instant::now());
+        state.shared.publish_status();
+    }
+    Ok(Json(DisplayState { enabled }))
+}
+
+/// Set or toggle the panel without powering the TV on or off.
+#[utoipa::path(post, path = "/api/display/{action}", tag = "LG Hue Sync",
+    params(("action" = String, Path, description = "on, off or toggle; toggle is not retry-safe")),
+    responses((status = 200, body = DisplayState), (status = 400, body = ErrorResponse),
+        (status = 502, body = ErrorResponse)))]
+async fn display_control(
+    State(state): State<AppState>,
+    Path(action): Path<String>,
+) -> Result<Json<DisplayState>, ApiError> {
+    if !matches!(action.as_str(), "on" | "off" | "toggle") {
+        return Err(ApiError::BadRequest(
+            "Display action must be on, off or toggle".into(),
+        ));
+    }
+    let _guard = state.shared.display_control.lock().await;
+    let current = crate::tv_power::display_enabled()
+        .await
+        .map_err(|error| ApiError::SetupFailed(error.to_string()))?
+        .ok_or_else(|| {
+            ApiError::SetupFailed(
+                "Display control unavailable in standby or unknown TV state".into(),
+            )
+        })?;
+    let enabled = match action.as_str() {
+        "on" => true,
+        "off" => false,
+        _ => !current,
+    };
+    let actual = if enabled == current {
+        Some(current)
+    } else {
+        crate::tv_power::set_display(enabled)
+            .await
+            .map_err(|error| ApiError::SetupFailed(error.to_string()))?
+    };
+    if let Some(enabled) = actual {
+        state.shared.display_off.store(!enabled, Ordering::Relaxed);
+        *state.shared.display_observed_at.lock().unwrap() = Some(std::time::Instant::now());
+        state.shared.publish_status();
+    }
+    Ok(Json(DisplayState { enabled: actual }))
 }
 
 /// Queue capture and output start.
@@ -1066,10 +1559,85 @@ async fn settings(
     Ok(Json(StatusMessage { status: "ok" }))
 }
 
-/// Apply a named color preset without saving configuration.
+/// Apply only the supplied tuning fields against the latest settings.
+#[utoipa::path(
+    patch, path = "/api/settings", tag = "LG Hue Sync",
+    request_body = serde_json::Value,
+    responses((status = 200, body = StatusMessage), (status = 400, body = ErrorResponse))
+)]
+async fn patch_settings(
+    State(state): State<AppState>,
+    Json(patch): Json<serde_json::Map<String, serde_json::Value>>,
+) -> Result<Json<StatusMessage>, ApiError> {
+    let _guard = state.shared.settings_update_lock.lock().await;
+    let mut current = serde_json::to_value(&*state.shared.current_settings.read().unwrap())
+        .map_err(|_| ApiError::SetupFailed("Could not read live settings".into()))?;
+    let fields = current.as_object_mut().expect("LiveSettings is a struct");
+    for (key, value) in patch {
+        let field = fields
+            .get_mut(&key)
+            .ok_or_else(|| ApiError::BadRequest(format!("Unknown live setting: {key}")))?;
+        *field = value;
+    }
+    let settings = serde_json::from_value(current)
+        .map_err(|_| ApiError::BadRequest("Invalid live settings".into()))?;
+    state.shared.apply_settings_locked(settings).await?;
+    Ok(Json(StatusMessage { status: "ok" }))
+}
+
+/// Change one visualization mode without replacing other live settings.
+#[utoipa::path(
+    post, path = "/api/visualization/{axis}/{mode}", tag = "LG Hue Sync",
+    params(
+        ("axis" = String, Path, description = "response or spatial_blend"),
+        ("mode" = String, Path, description = "slow, default, fast for response; local, balanced, soft for spatial_blend")
+    ),
+    responses(
+        (status = 200, body = StatusMessage),
+        (status = 400, body = ErrorResponse),
+        (status = 502, body = ErrorResponse)
+    )
+)]
+async fn set_visualization_mode(
+    State(state): State<AppState>,
+    Path((axis, mode)): Path<(String, String)>,
+) -> Result<Json<StatusMessage>, ApiError> {
+    let invalid = || ApiError::BadRequest("Unknown visualization axis or mode".to_string());
+    match axis.as_str() {
+        "response" => {
+            let &(_, (smooth, rise, fall, step)) = RESPONSE_MODES
+                .iter()
+                .find(|(name, _)| *name == mode)
+                .ok_or_else(invalid)?;
+            state
+                .shared
+                .update_settings(|settings| {
+                    settings.smoothing_factor = smooth;
+                    settings.rise_smoothing_factor = rise;
+                    settings.fall_smoothing_factor = fall;
+                    settings.max_color_step = step;
+                })
+                .await?;
+        }
+        "spatial_blend" => {
+            let &(_, blend) = BLEND_MODES
+                .iter()
+                .find(|(name, _)| *name == mode)
+                .ok_or_else(invalid)?;
+            state
+                .shared
+                .update_settings(|settings| settings.spatial_blend = blend)
+                .await?;
+        }
+        _ => return Err(invalid()),
+    }
+    Ok(Json(StatusMessage { status: "ok" }))
+}
+
+/// Apply a color preset while preserving temporal response; legacy fastResponse/lowStimulation names remain full profiles.
 #[utoipa::path(
     post, path = "/api/presets/{name}", tag = "LG Hue Sync",
-    params(("name" = String, Path, pattern = "^(neutral|highChroma|neonContrast|darkSceneDetail|fastResponse|lowStimulation)$")),
+    params(("name" = String, Path, pattern = "^(softColor|neutral|vividColor|highChroma|neonContrast|darkSceneDetail|fastResponse|lowStimulation)$")),
     responses(
         (status = 200, description = "Success", body = StatusMessage),
         (status = 400, description = "Invalid request", content((ErrorResponse = "application/json"), (String = "text/plain"))),
@@ -1317,6 +1885,7 @@ async fn test_pattern(
     let pattern = CalibrationPattern::parse(&pattern)
         .ok_or_else(|| ApiError::BadRequest("unknown test pattern".to_string()))?;
     *state.shared.calibration_pattern.write().unwrap() = pattern;
+    state.shared.publish_status();
     Ok(Json(StatusMessage { status: "ok" }))
 }
 
@@ -1439,6 +2008,61 @@ fn validate_device_ip(value: &str) -> Result<String, String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn black_frame_settings_default_validate_and_survive_colour_presets() {
+        let mut value = serde_json::to_value(settings()).unwrap();
+        value.as_object_mut().unwrap().remove("black_frame_hold_ms");
+        value.as_object_mut().unwrap().remove("black_frame_fade_ms");
+        let mut input: LiveSettings = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            (input.black_frame_hold_ms, input.black_frame_fade_ms),
+            (750, 2000)
+        );
+        for (hold, fade, valid) in [
+            (0, 0, true),
+            (5000, 10000, true),
+            (5001, 10000, false),
+            (5000, 10001, false),
+        ] {
+            input.black_frame_hold_ms = hold;
+            input.black_frame_fade_ms = fade;
+            assert_eq!(input.validate().is_ok(), valid);
+        }
+        input.black_frame_hold_ms = 1500;
+        input.black_frame_fade_ms = 3000;
+        Preset::named("neonContrast").unwrap().apply(&mut input);
+        assert_eq!(
+            (input.black_frame_hold_ms, input.black_frame_fade_ms),
+            (1500, 3000)
+        );
+
+        let mut config = serde_json::to_value(Config::new_default(
+            "fixture", "fixture", "fixture", "fixture",
+        ))
+        .unwrap();
+        config
+            .as_object_mut()
+            .unwrap()
+            .remove("black_frame_hold_ms");
+        config
+            .as_object_mut()
+            .unwrap()
+            .remove("black_frame_fade_ms");
+        let mut config: Config = serde_json::from_value(config).unwrap();
+        assert_eq!(
+            (config.black_frame_hold_ms, config.black_frame_fade_ms),
+            (750, 2000)
+        );
+        config.black_frame_hold_ms = input.black_frame_hold_ms;
+        config.black_frame_fade_ms = input.black_frame_fade_ms;
+        let restored: Config =
+            serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
+        assert_eq!(
+            (restored.black_frame_hold_ms, restored.black_frame_fade_ms),
+            (1500, 3000)
+        );
+    }
+
     fn settings() -> LiveSettings {
         LiveSettings {
             brightness_multiplier: 1.0,
@@ -1447,12 +2071,15 @@ mod tests {
             saturation_boost: 1.5,
             peak_weight: 0.35,
             spatial_blend: 0.0,
+            depth_influence: crate::config::default_depth_influence(),
             gamma: 1.0,
             noise_gate_threshold: 0.02,
             smoothing_factor: 0.35,
             rise_smoothing_factor: 0.35,
             fall_smoothing_factor: 0.35,
             strict_blackout: false,
+            black_frame_hold_ms: crate::config::default_black_frame_hold_ms(),
+            black_frame_fade_ms: crate::config::default_black_frame_fade_ms(),
             use_xy_gamut: false,
             letterbox_detection: true,
             hdr_tone_mapping: false,
@@ -1483,6 +2110,165 @@ mod tests {
             .unwrap(),
             receiver,
         )
+    }
+
+    #[tokio::test]
+    async fn pwa_assets_are_embedded_with_correct_types_and_revalidation() {
+        use tower::ServiceExt;
+        let (app, _receiver) = test_router();
+        for (path, content_type, expected) in [
+            (
+                "/manifest.webmanifest",
+                "application/manifest+json",
+                include_bytes!("../../frontend/public/manifest.webmanifest").as_slice(),
+            ),
+            (
+                "/favicon.svg",
+                "image/svg+xml",
+                include_bytes!("../../frontend/public/favicon.svg").as_slice(),
+            ),
+            (
+                "/icon-192.png",
+                "image/png",
+                include_bytes!("../../frontend/public/icon-192.png").as_slice(),
+            ),
+            (
+                "/icon-512.png",
+                "image/png",
+                include_bytes!("../../frontend/public/icon-512.png").as_slice(),
+            ),
+            (
+                "/apple-touch-icon.png",
+                "image/png",
+                include_bytes!("../../frontend/public/apple-touch-icon.png").as_slice(),
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(path)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert_eq!(response.headers()["content-type"], content_type, "{path}");
+            assert_eq!(response.headers()["cache-control"], "no-cache", "{path}");
+            let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
+            assert_eq!(bytes.as_ref(), expected, "{path}");
+            if path == "/manifest.webmanifest" {
+                let manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(manifest["name"], "QSync");
+                assert_eq!(manifest["display"], "standalone");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn nv12_stream_is_bounded_exclusive_and_ends_on_capture_pause_without_commands() {
+        use futures_util::StreamExt;
+        use tower::ServiceExt;
+        let (sender, mut receiver) = mpsc::channel(2);
+        let shared = Arc::new(SharedState::new(
+            settings(),
+            String::new(),
+            String::new(),
+            String::new(),
+            Vec::new(),
+            sender,
+        ));
+        let initial_settings =
+            serde_json::to_value(&*shared.current_settings.read().unwrap()).unwrap();
+        let app = build_router(AppState {
+            shared: Arc::clone(&shared),
+            config_path: PathBuf::new(),
+            bonjour: Arc::new(Mutex::new(watch::channel(false).0)),
+        })
+        .unwrap();
+        let request = |uri| {
+            axum::http::Request::builder()
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(request("/api/stream/nv12?fps=0"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(request("/api/stream/nv12"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        shared.capture_hardware.store(true, Ordering::Relaxed);
+        shared.set_sync_state(SyncState::Running, None);
+        assert_eq!(
+            app.clone()
+                .oneshot(request("/api/stream/nv12"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_IMPLEMENTED
+        );
+        shared.nv12_supported.store(true, Ordering::Relaxed);
+        let response = app
+            .clone()
+            .oneshot(request("/api/stream/nv12?fps=10"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/x-qsync-nv12"
+        );
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(
+            app.clone()
+                .oneshot(request("/api/stream/nv12"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        shared.nv12_stream.publish(2, 2, 2, &[16; 4], &[128; 2]);
+        let mut body = response.into_body().into_data_stream();
+        let packet = tokio::time::timeout(std::time::Duration::from_secs(1), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let header_len = u32::from_be_bytes(packet[..4].try_into().unwrap()) as usize;
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&packet[4..4 + header_len]).unwrap();
+        assert_eq!(metadata["format"], "nv12");
+        assert_eq!(&packet[4 + header_len..], &[16, 16, 16, 16, 128, 128]);
+        shared.set_sync_state(SyncState::UnsupportedSource, None);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), body.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(
+            serde_json::to_value(&*shared.current_settings.read().unwrap()).unwrap(),
+            initial_settings
+        );
+        shared.set_sync_state(SyncState::Running, None);
+        let response = app.oneshot(request("/api/stream/nv12")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        drop(response);
     }
 
     #[tokio::test]
@@ -1532,6 +2318,81 @@ mod tests {
             .unwrap();
         let frame: PreviewFrame = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(frame.rgb, [10, 20, 30]);
+        shared.set_sync_state(SyncState::UnsupportedSource, None);
+        assert_eq!(
+            app.clone().oneshot(request()).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        shared.set_sync_state(SyncState::Running, None);
+        assert_eq!(
+            app.oneshot(request()).await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_exports_raw_rgb_without_commands_and_clears_on_source_pause() {
+        use tower::ServiceExt;
+        let (sender, mut receiver) = mpsc::channel(2);
+        let shared = Arc::new(SharedState::new(
+            settings(),
+            String::new(),
+            String::new(),
+            String::new(),
+            Vec::new(),
+            sender,
+        ));
+        let app = build_router(AppState {
+            shared: shared.clone(),
+            config_path: PathBuf::new(),
+            bonjour: Arc::new(Mutex::new(watch::channel(false).0)),
+        })
+        .unwrap();
+        let request = || {
+            axum::http::Request::builder()
+                .uri("/api/stream/frame")
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        let response = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        shared.capture_hardware.store(true, Ordering::Relaxed);
+        shared.set_sync_state(SyncState::Running, None);
+        assert_eq!(
+            app.clone().oneshot(request()).await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+        shared
+            .stream_frames
+            .publish(&crate::capture::CapturedFrame {
+                data: &[10, 20, 30, 255],
+                width: 1,
+                height: 1,
+                is_bgra: false,
+            });
+        let response = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/octet-stream"
+        );
+        assert_eq!(response.headers()["x-frame-width"], "1");
+        assert_eq!(response.headers()["x-frame-height"], "1");
+        assert!(
+            response.headers()["x-captured-unix-ms"]
+                .to_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                > 0
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), [10, 20, 30]);
+        assert!(receiver.try_recv().is_err());
         shared.set_sync_state(SyncState::UnsupportedSource, None);
         assert_eq!(
             app.clone().oneshot(request()).await.unwrap().status(),
@@ -1659,7 +2520,7 @@ mod tests {
         let tasks = start_web_server(0, false, shared, PathBuf::new(), shutdown.clone())
             .await
             .unwrap();
-        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks.len(), 2);
         tasks.close();
         shutdown.cancel();
         tokio::time::timeout(std::time::Duration::from_secs(1), tasks.wait())
@@ -1766,16 +2627,25 @@ mod tests {
         let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(document["info"]["version"], env!("CARGO_PKG_VERSION"));
         let paths = document["paths"].as_object().unwrap();
-        assert_eq!(paths.len(), 19);
+        assert_eq!(paths.len(), 27);
         for (path, method) in [
             ("/api/status", "get"),
+            ("/api/status/events", "get"),
+            ("/api/diagnostics/sample", "post"),
+            ("/api/display", "get"),
+            ("/api/display/{action}", "post"),
             ("/api/preview/frame", "get"),
+            ("/api/preview/events", "get"),
+            ("/api/stream/frame", "get"),
+            ("/api/stream/nv12", "get"),
             ("/api/preview/render", "post"),
             ("/api/bonjour", "post"),
             ("/api/start", "post"),
             ("/api/stop", "post"),
             ("/api/toggle", "post"),
             ("/api/settings", "post"),
+            ("/api/settings", "patch"),
+            ("/api/visualization/{axis}/{mode}", "post"),
             ("/api/presets/{name}", "post"),
             ("/api/presets/{name}/reset", "post"),
             ("/api/nanoleaf/alignment", "post"),
@@ -1795,7 +2665,7 @@ mod tests {
             .is_some());
         let schemas = &document["components"]["schemas"];
         let live = &schemas["LiveSettings"];
-        assert_eq!(live["properties"]["gamma"]["minimum"], 0.8);
+        assert_eq!(live["properties"]["gamma"]["minimum"], 0.5);
         assert_eq!(live["properties"]["gamma"]["maximum"], 2.0);
         assert!(live["required"]
             .as_array()
@@ -1844,6 +2714,203 @@ mod tests {
         assert!(status.get("sync").is_none());
         assert_eq!(status["diagnostics"]["sampled_unix_ms"], 0);
         assert_eq!(status["diagnostics"]["video"]["available"], false);
+    }
+
+    #[test]
+    fn coarse_tuning_range_extremes_validate() {
+        let mut settings = settings();
+        settings.hue_output_brightness = 0.0;
+        settings.nanoleaf_output_brightness = 2.5;
+        assert!(settings.validate().is_ok());
+        settings.hue_output_brightness = 2.5;
+        settings.nanoleaf_output_brightness = 0.0;
+        settings.saturation_boost = 0.5;
+        settings.gamma = 0.5;
+        settings.peak_weight = 1.0;
+        settings.smoothing_factor = 1.0;
+        settings.rise_smoothing_factor = 1.0;
+        settings.fall_smoothing_factor = 1.0;
+        assert!(settings.validate().is_ok());
+        settings.saturation_boost = 0.49;
+        assert!(settings.validate().is_err());
+    }
+
+    #[tokio::test]
+    async fn status_subscription_sends_initial_and_command_state() {
+        use tower::ServiceExt;
+        let (app, mut commands) = test_router();
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::get("/api/status/events")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+        let mut body = response.into_body().into_data_stream();
+        use futures_util::StreamExt;
+        let initial = body.next().await.unwrap().unwrap();
+        assert!(std::str::from_utf8(&initial)
+            .unwrap()
+            .contains("\"requested_running\":true"));
+        let result = app
+            .oneshot(
+                axum::http::Request::post("/api/stop")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.status(), StatusCode::OK);
+        assert!(matches!(commands.recv().await, Some(ControlCommand::Stop)));
+        let changed = tokio::time::timeout(std::time::Duration::from_secs(1), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(std::str::from_utf8(&changed)
+            .unwrap()
+            .contains("\"requested_running\":false"));
+    }
+
+    #[tokio::test]
+    async fn tuning_patch_preserves_other_settings_and_rejects_invalid_values() {
+        use tower::ServiceExt;
+        let (app, mut commands) = test_router();
+        for (body, expected) in [
+            (r#"{"brightness_multiplier":9}"#, StatusCode::BAD_REQUEST),
+            (r#"{"unknown":true}"#, StatusCode::BAD_REQUEST),
+            (r#"{"brightness_multiplier":1.5}"#, StatusCode::OK),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::patch("/api/settings")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+            if expected != StatusCode::OK {
+                assert!(commands.try_recv().is_err());
+            }
+        }
+        let Some(ControlCommand::ApplySettings(updated)) = commands.recv().await else {
+            panic!("expected settings update");
+        };
+        assert_eq!(updated.brightness_multiplier, 1.5);
+        assert_eq!(updated.gamma, settings().gamma);
+    }
+
+    #[tokio::test]
+    async fn visualization_modes_patch_independent_settings_and_report_custom_values() {
+        use tower::ServiceExt;
+        let (app, mut commands) = test_router();
+        let post = |path| {
+            axum::http::Request::post(path)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(post("/api/visualization/response/soft"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(commands.try_recv().is_err());
+        assert_eq!(
+            app.clone()
+                .oneshot(post("/api/visualization/response/slow"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let Some(ControlCommand::ApplySettings(slow)) = commands.recv().await else {
+            panic!("expected response update");
+        };
+        assert_eq!(slow.max_color_step, 6);
+        assert_eq!(slow.spatial_blend, settings().spatial_blend);
+        assert_eq!(
+            app.oneshot(post("/api/visualization/spatial_blend/soft"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let Some(ControlCommand::ApplySettings(mut combined)) = commands.recv().await else {
+            panic!("expected spatial blend update");
+        };
+        assert_eq!(combined.brightness_multiplier, slow.brightness_multiplier);
+        assert_eq!(combined.spatial_blend, 0.3);
+        assert_eq!(
+            VisualizationModes::from_settings(&combined).response,
+            Some("slow")
+        );
+        assert_eq!(
+            VisualizationModes::from_settings(&combined).spatial_blend,
+            Some("soft")
+        );
+        combined.max_color_step = 19;
+        assert_eq!(VisualizationModes::from_settings(&combined).response, None);
+    }
+
+    #[tokio::test]
+    async fn display_rejects_unknown_actions_without_device_access() {
+        use tower::ServiceExt;
+        let (app, _) = test_router();
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/display/power-off")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        let (sender, _receiver) = mpsc::channel(1);
+        let shared = SharedState::new(
+            settings(),
+            String::new(),
+            String::new(),
+            String::new(),
+            Vec::new(),
+            sender,
+        );
+        let original = std::time::Instant::now();
+        shared.observe_display_power(true, original);
+        assert!(!shared.display_off.load(Ordering::Relaxed));
+        let command_received_at = original + std::time::Duration::from_millis(2);
+        let newer_event = command_received_at + std::time::Duration::from_millis(1);
+        {
+            let _guard = shared.display_control.lock().await;
+            shared.display_off.store(true, Ordering::Relaxed);
+            *shared.display_observed_at.lock().unwrap() = Some(command_received_at);
+            shared.observe_display_power(true, newer_event);
+            assert!(shared.display_off.load(Ordering::Relaxed));
+            assert_eq!(
+                *shared.display_observed_at.lock().unwrap(),
+                Some(command_received_at)
+            );
+        }
+        // Replaying a cached Active observation cannot undo the newer display-off command.
+        shared.observe_display_power(true, original);
+        shared.observe_display_power(true, command_received_at);
+        assert!(shared.display_off.load(Ordering::Relaxed));
+        shared.observe_display_power(true, newer_event);
+        assert!(!shared.display_off.load(Ordering::Relaxed));
+        assert_eq!(
+            *shared.display_observed_at.lock().unwrap(),
+            Some(newer_event)
+        );
     }
 
     #[tokio::test]
@@ -1954,9 +3021,9 @@ mod tests {
     fn preset_changes_only_shared_color_controls() {
         for (name, blend) in [
             ("neutral", 0.0),
-            ("highChroma", 0.15),
-            ("neonContrast", 0.08),
-            ("darkSceneDetail", 0.1),
+            ("highChroma", 0.0),
+            ("neonContrast", 0.0),
+            ("darkSceneDetail", 0.0),
             ("fastResponse", 0.0),
             ("lowStimulation", 0.3),
         ] {
@@ -1973,8 +3040,8 @@ mod tests {
         input.spatial_blend = 0.25;
         Preset::named("neonContrast").unwrap().apply(&mut input);
         assert_eq!(input.saturation_boost, 2.0);
-        assert_eq!(input.spatial_blend, 0.08);
-        assert_eq!(input.rise_smoothing_factor, 0.45);
+        assert_eq!(input.spatial_blend, 0.25);
+        assert_eq!(input.rise_smoothing_factor, 0.35);
         assert!(input.strict_blackout);
         assert_eq!(input.hue_output_brightness, 0.7);
         assert_eq!(input.nanoleaf_output_brightness, 0.8);
@@ -2094,6 +3161,76 @@ mod tests {
         assert!(!snapshot.requested_running);
         assert_eq!(snapshot.pipeline_state, SyncState::Faulted);
         assert_eq!(snapshot.last_error.as_deref(), Some("capture busy"));
+    }
+
+    #[tokio::test]
+    async fn color_presets_preserve_independent_response() {
+        let defaults = Config::new_default("", "", "", "");
+        assert_eq!(defaults.active_preset.as_deref(), Some("neutral"));
+        assert_eq!(
+            (
+                defaults.saturation_boost,
+                defaults.spatial_blend,
+                defaults.smoothing_factor
+            ),
+            (1.0, 0.15, 0.35)
+        );
+        let (sender, mut receiver) = mpsc::channel(8);
+        let shared = SharedState::new(
+            settings(),
+            String::new(),
+            String::new(),
+            String::new(),
+            Vec::new(),
+            sender,
+        );
+        shared
+            .select_preset("neonContrast".into(), false)
+            .await
+            .unwrap();
+        receiver.recv().await.unwrap();
+        let mut slow = shared.current_settings.read().unwrap().clone();
+        slow.smoothing_factor = 0.2;
+        slow.rise_smoothing_factor = 0.18;
+        slow.fall_smoothing_factor = 0.22;
+        slow.max_color_step = 6;
+        slow.spatial_blend = 0.3;
+        shared.apply_settings(slow.clone()).await.unwrap();
+        receiver.recv().await.unwrap();
+        assert!(
+            !shared.preset_modified(),
+            "Response changes must not modify the colour profile"
+        );
+        slow.saturation_boost = 1.8;
+        shared.apply_settings(slow.clone()).await.unwrap();
+        receiver.recv().await.unwrap();
+        let (_, saved) = shared.preset_save_snapshot(&slow);
+        shared.mark_presets_saved(saved);
+        for (name, reset) in [
+            ("darkSceneDetail", false),
+            ("neonContrast", false),
+            ("neonContrast", true),
+            ("softColor", false),
+            ("vividColor", false),
+            ("neutral", false),
+        ] {
+            shared.select_preset(name.into(), reset).await.unwrap();
+            receiver.recv().await.unwrap();
+            let current = shared.current_settings.read().unwrap();
+            assert_eq!(
+                (
+                    current.smoothing_factor,
+                    current.rise_smoothing_factor,
+                    current.fall_smoothing_factor,
+                    current.max_color_step
+                ),
+                (0.2, 0.18, 0.22, 6)
+            );
+            assert_eq!(current.spatial_blend, 0.3);
+            if name == "neonContrast" && !reset {
+                assert_eq!(current.saturation_boost, 1.8);
+            }
+        }
     }
 
     #[tokio::test]
@@ -2235,6 +3372,22 @@ mod tests {
 
     #[test]
     fn spatial_blend_defaults_and_validation_are_backward_compatible() {
+        let mut json = serde_json::to_value(settings()).unwrap();
+        json.as_object_mut().unwrap().remove("depth_influence");
+        let legacy: LiveSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(legacy.depth_influence, 0.5);
+        for value in [0.0, 0.5, 1.0] {
+            let mut input = settings();
+            input.depth_influence = value;
+            assert!(input.validate().is_ok());
+            Preset::named("vividColor").unwrap().apply(&mut input);
+            assert_eq!(input.depth_influence, value);
+        }
+        for value in [-0.1, 1.1, f32::NAN, f32::INFINITY] {
+            let mut input = settings();
+            input.depth_influence = value;
+            assert!(input.validate().is_err());
+        }
         let mut json = serde_json::to_value(settings()).unwrap();
         json.as_object_mut().unwrap().remove("spatial_blend");
         let old: LiveSettings = serde_json::from_value(json).unwrap();

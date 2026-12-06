@@ -2,6 +2,7 @@ use anyhow::{anyhow, Context, Result};
 use libloading::{Library, Symbol};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::Path;
+use std::time::Instant;
 use tracing::{error, info, warn};
 
 use super::{CaptureError, CapturedFrame, NativeCaptureError, ScreenCapture};
@@ -250,9 +251,8 @@ pub struct VtCapture {
     height: u32,
     stride: u32,
     rgb_buffer: Vec<u8>,
+    nv12_stream: Option<std::sync::Arc<crate::frame_stream::Nv12Stream>>,
     is_stopped: bool,
-    last_addr0: usize,
-    stale_count: u32,
     raw_stats_enabled: bool,
     last_raw_stats: Option<RawNv12Stats>,
     fn_current_buff_info: FnVtCaptureCurrentCaptureBuffInfo,
@@ -1211,8 +1211,13 @@ impl VtCapture {
             "Loading webOS libvtcapture driver from {}...",
             LIBVTCAPTURE_PATH
         );
+        let started = Instant::now();
         let lib = unsafe { Library::new(LIBVTCAPTURE_PATH) }
             .map_err(|e| anyhow!("Failed to dlopen {}: {}", LIBVTCAPTURE_PATH, e))?;
+        info!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Loaded webOS capture library"
+        );
 
         unsafe {
             let fn_create: Symbol<FnVtCaptureCreate> = lib
@@ -1247,7 +1252,13 @@ impl VtCapture {
                 .map_err(|e| anyhow!("Symbol vtCapture_release not found: {}", e))?;
 
             // 1. Create driver instance
+            info!("Calling vtCapture_create");
+            let started = Instant::now();
             let driver = frame_create(*fn_create)?;
+            info!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "vtCapture_create returned"
+            );
             if driver.is_null() {
                 return Err(anyhow!("vtCapture_create returned NULL"));
             }
@@ -1258,6 +1269,8 @@ impl VtCapture {
             client_id[1] = b'0';
             let caller_id = CString::new("org.webosbrew.lg-hue-sync")?;
 
+            info!("Calling vtCapture_init");
+            let started = Instant::now();
             let ret_init = match frame_native!(
                 lg_frame_guard_init,
                 "init",
@@ -1272,6 +1285,11 @@ impl VtCapture {
                     return Err(err);
                 }
             };
+            info!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                code = ret_init,
+                "vtCapture_init returned"
+            );
             if ret_init != 0 {
                 let _ = frame_release(*fn_release, driver);
                 if ret_init == 11 {
@@ -1490,9 +1508,8 @@ impl VtCapture {
                 height,
                 stride,
                 rgb_buffer: vec![0; rgb_size],
+                nv12_stream: None,
                 is_stopped: false,
-                last_addr0: 0,
-                stale_count: 0,
                 raw_stats_enabled: false,
                 last_raw_stats: None,
                 fn_current_buff_info: *fn_current_buff_info,
@@ -1643,6 +1660,16 @@ pub(super) fn nv12_lengths(width: u32, height: u32, stride: u32) -> Result<(usiz
 }
 
 impl ScreenCapture for VtCapture {
+    fn supports_nv12_stream(&self) -> bool {
+        true
+    }
+
+    fn set_nv12_stream(&mut self, stream: &std::sync::Arc<crate::frame_stream::Nv12Stream>) {
+        if self.nv12_stream.is_none() {
+            self.nv12_stream = Some(std::sync::Arc::clone(stream));
+        }
+    }
+
     fn acquire_frame(&mut self) -> std::result::Result<CapturedFrame<'_>, CaptureError> {
         self.last_raw_stats = None;
         if self.is_stopped {
@@ -1678,23 +1705,7 @@ impl ScreenCapture for VtCapture {
             }));
         }
 
-        let curr_addr = buf_info.start_addr0 as usize;
-        if curr_addr == self.last_addr0 {
-            self.stale_count += 1;
-            // Unchanged address for > 1.5s (90 frames at 60 FPS) indicates frozen video pipe / timing change
-            if self.stale_count >= 90 {
-                warn!("Hardware capture buffer address unchanged for 1.5s: resetting pipeline to prevent display mute...");
-                self.stop_stream();
-                return Err(CaptureError::RestartRequired {
-                    backend: "libvtcapture",
-                    reason: "buffer address unchanged for 90 acquisitions",
-                });
-            }
-        } else {
-            self.last_addr0 = curr_addr;
-            self.stale_count = 0;
-        }
-
+        // A driver can update pixels in place. Its buffer address is not a frame counter.
         let (y_len, uv_len, _) = nv12_lengths(self.width, self.height, self.stride)?;
         if buf_info.size0 < 0
             || (buf_info.size0 as usize) < y_len
@@ -1709,6 +1720,9 @@ impl ScreenCapture for VtCapture {
         let y_plane = unsafe { std::slice::from_raw_parts(buf_info.start_addr0, y_len) };
         if !buf_info.start_addr1.is_null() {
             let uv_plane = unsafe { std::slice::from_raw_parts(buf_info.start_addr1, uv_len) };
+            if let Some(stream) = &self.nv12_stream {
+                stream.publish(self.width, self.height, self.stride, y_plane, uv_plane);
+            }
             if self.raw_stats_enabled {
                 self.last_raw_stats = Some(central_nv12_stats(
                     self.width,
@@ -1760,6 +1774,8 @@ impl ScreenCapture for VtCapture {
 impl Drop for VtCapture {
     fn drop(&mut self) {
         if !self.driver.is_null() {
+            let started = Instant::now();
+            info!("Releasing webOS capture driver");
             let client_ptr = self.client_id.as_ptr() as *const c_char;
             if !self.is_stopped {
                 let _ = frame_native!(
@@ -1786,6 +1802,10 @@ impl Drop for VtCapture {
             }
             let _ = frame_release(self.fn_release, self.driver);
             self.driver = std::ptr::null_mut();
+            info!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "Released webOS capture driver"
+            );
         }
     }
 }
@@ -2181,7 +2201,7 @@ mod tests {
     fn colored_nv12_fixture_locks_current_bt601_conversion() {
         let mut rgba = [0u8; 16];
         convert_nv12_to_rgba(2, 2, 2, &[100; 4], &[64, 192], &mut rgba).unwrap();
-        for pixel in rgba.chunks_exact(4) {
+        for pixel in rgba.as_chunks::<4>().0 {
             assert_eq!(pixel, &[200, 71, 0, 255]);
         }
     }
@@ -2296,7 +2316,11 @@ mod tests {
                             "YUV={y},{u},{v}: {rgba:?}, expected={reference:?}"
                         );
                     }
-                    assert!(rgba.chunks_exact(4).all(|p| p == &rgba[..4] && p[3] == 255));
+                    assert!(rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|p| p == &rgba[..4] && p[3] == 255));
                     {
                         let c = 298 * (i32::from(y) - 16).max(0);
                         let d = i32::from(u) - 128;
@@ -2323,8 +2347,10 @@ mod tests {
             let mut rgba = vec![17; size];
             convert_nv12_to_rgba(3, 3, 4, &[235; 11], &[128; 8], &mut rgba).unwrap();
             assert!(rgba[..36]
-                .chunks_exact(4)
-                .all(|p| p == [255, 255, 255, 255]));
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [255, 255, 255, 255]));
             assert!(rgba[36..].iter().all(|v| *v == 17));
         }
         let mut rgba = [17; 4];

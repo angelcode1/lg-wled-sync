@@ -7,6 +7,105 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.1] - 2026-12-01
+
+- Keep the last light colours through reported HDMI timing and SDR, HDR10 or Dolby Vision changes. Resume on the first ready, non-black frame within the existing five-second hold.
+- Retry temporarily unavailable frames on the current capture session during a detected switch. Reused buffer addresses no longer trigger capture restarts.
+- Update Rust, dashboard, Home Assistant test and build dependencies.
+- Move the independent Hue and Nanoleaf sync switches to the top of the Home Assistant card, remove duplicate connection rows and links, and tighten the spacing between panels.
+
+## [1.5.0] - 2026-11-19
+
+- Give Screen sync and Display large switches on the Home Assistant card and remove its LG media player row.
+- Add horizontally draggable calibration dials and collapsible diagnostics that refresh after HDMI capture settles.
+- Include a Home Assistant automation blueprint to pause screen sync after sustained room brightness.
+
+## [1.4.3-beta.4] - 2026-11-13
+
+- Animate the selection indicator for the three Home Assistant ambient presets and request Companion app selection haptics.
+- Group the existing calibration sliders, processing switches, and save controls in Advanced tuning. The beta 3 TV daemon supports these controls.
+
+## [1.4.3-beta.3] - 2026-11-13
+
+- Add a Home Assistant Sections preset, ambient preset buttons, advanced tuning entities, linked LG TV controls, signal diagnostics and pipeline activity events.
+- Add optional MQTT status and availability publishing, independent of Bonjour.
+
+## [1.4.3-beta.2] - 2026-11-13
+
+- Show Hue sampling boxes and Nanoleaf perimeter segments over the Home Assistant HDMI preview.
+- Size the Home Assistant relay buffer for full preview frames.
+
+## [1.4.3-beta.1] - 2026-11-13
+
+- Add an opt-in live HDMI thumbnail to the Home Assistant QSync card using the existing TV preview stream.
+- The preview works with the existing 1.4.1 and 1.4.2 TV daemons.
+
+## [1.4.2] - 2026-11-13
+
+- Link QSync to its LG webOS TV in Home Assistant using the TV's registered MAC addresses.
+- Add optional Hue Bridge and Nanoleaf controller shortcuts to the QSync dashboard card. Choose the devices in setup or Reconfigure. This works with the 1.4.1 TV daemon.
+
+## [1.4.1] - 2026-11-13
+
+- Align the QSync daemon, webOS launcher, and Home Assistant integration versions.
+- Bundle the theme-aware QSync dashboard card, visualization controls, and diagnostics for Home Assistant.
+
+- Publish dashboard and Home Assistant status over server-sent events. Collect extended diagnostics on demand.
+- Add an opt-in live HDMI thumbnail preview.
+- Reuse cached video event data across capture ticks and log native capture initialization and release timings.
+- Update the TV daemon before updating in HACS if the installed daemon does not yet expose `/api/status/events`. The QSync 1.2.0 TV trial already supports this endpoint.
+
+## [1.1.0] - 2026-11-03
+
+### Changed
+- Use robust regional colour estimates for Hue and Nanoleaf: trim the lowest and highest 1% of weighted luminance mass, and average bright pixels instead of selecting one brightest pixel.
+- Give identified single-channel Hue fixtures wider Gaussian sampling footprints anchored to their authoritative Hue positions, with gentler independent brightness and colour response. Preserve narrow Nanoleaf 4D perimeter regions, multi-segment Hue gradient channels and legacy/manual geometry.
+- Add regional black-gate hysteresis to reduce threshold chatter while preserving Strict black and whole-screen hold/fade behaviour.
+
+### Fixed
+- Apply black-frame hold/fade only to output copies, preserving normal colour-smoothing history when picture returns.
+- Preserve brightness while smoothing between equally bright colours, and retain authoritative Gaussian centres where footprints meet screen edges.
+
+### Validation
+- Host checks cover 140 Rust tests, 9 frontend tests, Svelte diagnostics, formatting, Clippy and release metadata. Native ARMv7 builds pass ELF32, soft-float, loader and glibc <= 2.28 checks.
+- The pre-version-bump feature build was deployed with matching binary hashes, retained rollback, preserved credentials/settings, active hardware capture and both output connections. The user confirmed Hue Color Lamp 2 stays steady on a paused non-black frame with hold/fade enabled after the output-history correction.
+- Physical black-screen fade and return-to-picture behaviour remain unverified. Published daemon assets are independently built by CI; launcher-only packages and manifests remain unpublished.
+
+## [1.0.2] - 2026-11-03
+
+### Added
+- Hold the last Hue and Nanoleaf colours during whole-screen black interruptions for 750 ms, then fade to off over 2000 ms. Returning picture cancels the fade; individual dark regions retain Strict black behaviour.
+- Add independent hold/fade controls under Processing options, with validated persisted settings and backwards-compatible defaults. Set both durations to zero to disable protection; colour presets preserve them.
+- Add QSync web app installation guidance, a web manifest and embedded icons. Browser support determines installation availability; no offline cache or service worker is installed.
+
+### Fixed
+- Preserve Nanoleaf colour history when live settings resend unchanged alignment. Clear held colours on actual alignment changes, Stop, source pauses and output disable.
+
+### Validation
+- Host checks cover 134 Rust tests, 9 frontend tests, Svelte diagnostics, formatting, Clippy and release metadata. Native ARMv7 builds pass ELF32, soft-float, loader and glibc <= 2.28 checks.
+- The pre-version-bump feature build was installed on the TV with matching binary hashes, a retained rollback binary, active hardware capture and both output connections. Configuration changed only to add the two new timing defaults. Physical fade behaviour remains unverified.
+- Published daemon assets are independently built by Docker CI; launcher-only packages and manifests remain unpublished.
+
+## [1.0.1] - 2026-10-30
+
+### Changed
+- Rebuild the embedded dashboard with Svelte, Tailwind and selected shadcn-svelte components; keep the existing local HTTP API and single-file deployment.
+- Use consistent Item rows and touch-sized Switches for processing/device settings, with pressed Toggles for screen sync, display and light regions.
+- Make Colour, Response and Spatial preset groups independently combinable, automatically save selections, and restore the last saved choices.
+- Add bounded Off/Mild/Strong depth influence while preserving Hue channel centres and separate gradient-channel sampling.
+- Combine capture polling ceiling, measured light-update rate and sender connection status into one diagnostic gauge; distinguish paused, stale and unavailable readings.
+
+### Fixed
+- Add display-only on/off/toggle HTTP controls and pause screen synchronization while the display is off, independently of TV standby power.
+- Keep tuning preview capture explicit and frozen; remove live polling from colour tuning and avoid redundant settings updates.
+- Use practical fader/output-trim steps, place Strict black with Black gate, and group infrequent processing options separately.
+- Harden atomic configuration writes and preserve independent preset overrides and device credentials.
+
+### Validation
+- Host checks cover 127 Rust tests, 9 frontend tests, Svelte diagnostics, formatting, Clippy and release metadata. Native ARMv7 builds pass ELF32, soft-float, loader and glibc <= 2.28 checks.
+- The pre-version-bump UX build was deployed and its binary hash, service, dashboard, hardware capture and Hue/Nanoleaf connections verified. Physical colour accuracy and iPhone haptics were not measured.
+- HLS, native video encoding and audio interception are excluded. CI builds published daemon assets independently; launcher-only packages/manifests remain unpublished.
+
 ## [1.0.0] - 2026-10-29
 
 ### Added

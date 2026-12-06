@@ -1,0 +1,34 @@
+{
+  "name": "qsync-dashboard",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 18089 --strictPort",
+    "build": "vite build",
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "test": "bun test src"
+  },
+  "dependencies": {
+    "@lucide/svelte": "^1.84.0",
+    "@tailwindcss/vite": "^4.3.5",
+    "clsx": "^2.1.1",
+    "hls.js": "^1.7.4",
+    "ios-haptics": "^3.3.0",
+    "svelte": "^5.59.2",
+    "tailwind-merge": "^3.7.2",
+    "tailwind-variants": "^4.1.0",
+    "tailwindcss": "^4.3.5"
+  },
+  "devDependencies": {
+    "@internationalized/date": "^3.12.4",
+    "@sveltejs/vite-plugin-svelte": "^7.3.2",
+    "@types/bun": "^1.4.5",
+    "bits-ui": "^2.22.0",
+    "prettier": "^3.10.1",
+    "prettier-plugin-svelte": "^4.2.0",
+    "svelte-check": "^4.7.9",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.0",
+    "vite-plugin-singlefile": "^2.3.4"
+  }
+}

@@ -2,6 +2,7 @@ mod capture;
 mod capture_source;
 mod color;
 mod config;
+mod frame_stream;
 mod hue;
 mod local_http;
 mod ls2_probe;
@@ -10,6 +11,7 @@ mod nanoleaf;
 mod output;
 mod runtime;
 mod setup;
+mod tv_events;
 mod tv_power;
 mod video_mode;
 mod web;
@@ -416,6 +418,21 @@ impl HueStatus {
         }
         self.enabled = config.is_some();
         self.events.request(config);
+    }
+}
+
+fn observe_hue_status(
+    worker: &mut HueStatus,
+    config: &Config,
+    commands: &mut PendingCommands,
+    enabled: bool,
+) -> Option<hue::StreamState> {
+    // Defer processing during management work without cancelling the subscription.
+    worker.request(enabled.then_some(config));
+    if enabled && !commands.has_management_action() {
+        poll_hue_status(worker, config, commands)
+    } else {
+        None
     }
 }
 
@@ -882,6 +899,9 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
     hue_status.blocked = hue_active;
     hue_status.needs_refresh = hue_active;
 
+    for zone in &mut config.zones {
+        zone.set_depth_influence(config.depth_influence);
+    }
     let mut hue_sampler = if hue_active {
         Some(ZoneSampler::new(
             config.zones.clone(),
@@ -897,6 +917,7 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
     if let Some(ref mut sampler) = hue_sampler {
         sampler.set_temporal_response(config.rise_smoothing_factor, config.fall_smoothing_factor);
         sampler.set_strict_blackout(config.strict_blackout);
+        sampler.set_black_frame_timing(config.black_frame_hold_ms, config.black_frame_fade_ms);
         sampler.set_peak_weight(config.peak_weight);
         sampler.set_spatial_blend(config.spatial_blend);
         sampler.set_gamma(config.gamma);
@@ -947,6 +968,7 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
     if let Some(ref mut sampler) = nanoleaf_sampler {
         sampler.set_temporal_response(config.rise_smoothing_factor, config.fall_smoothing_factor);
         sampler.set_strict_blackout(config.strict_blackout);
+        sampler.set_black_frame_timing(config.black_frame_hold_ms, config.black_frame_fade_ms);
         sampler.set_peak_weight(config.peak_weight);
         sampler.set_spatial_blend(config.spatial_blend);
         sampler.set_gamma(config.gamma);
@@ -1070,12 +1092,15 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
         saturation_boost: config.saturation_boost,
         peak_weight: config.peak_weight,
         spatial_blend: config.spatial_blend,
+        depth_influence: config.depth_influence,
         gamma: config.gamma,
         noise_gate_threshold: config.noise_gate_threshold,
         smoothing_factor: config.smoothing_factor,
         rise_smoothing_factor: config.rise_smoothing_factor,
         fall_smoothing_factor: config.fall_smoothing_factor,
         strict_blackout: config.strict_blackout,
+        black_frame_hold_ms: config.black_frame_hold_ms,
+        black_frame_fade_ms: config.black_frame_fade_ms,
         use_xy_gamut: config.use_xy_gamut,
         letterbox_detection: config.letterbox_detection,
         hdr_tone_mapping: config.hdr_tone_mapping,
@@ -1129,7 +1154,12 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
         .capture_hardware
         .store(capture.is_real_hardware(), Ordering::Relaxed);
 
+    let mut tv_events = tv_events::TvEvents::start(shutdown.clone());
     let web_shutdown = CancellationToken::new();
+    let mqtt_task = config
+        .mqtt
+        .clone()
+        .map(|settings| shared_state.start_mqtt(settings, web_shutdown.clone()));
     let web_tasks = match start_web_server(
         8088,
         config.bonjour_enabled,
@@ -1149,24 +1179,23 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
     let mut auto_tv_power = config.auto_tv_power;
 
     let mut output_gate = OutputGate::default();
+    // Last published field, replayed only while an HDMI signal transition is held.
+    let mut held_field: Option<color::pipeline::ColorField> = None;
     let mut light_update_count = 0u32;
     let mut light_update_window = tokio::time::Instant::now();
     let mut capture_retry = RetryState::new();
     if !capture.is_real_hardware() {
         capture_retry.failure();
     }
+    let mut signal_hold = tv_events::SignalTransitionHold::default();
     let mut capture_recovery = CaptureRecovery::default();
     let mut capture_faulted = false;
-    let mut last_tv_power_poll = tokio::time::Instant::now() - Duration::from_secs(2);
-    let mut last_tv_power_warning = tokio::time::Instant::now() - Duration::from_secs(30);
-    let mut last_source_fps_poll = tokio::time::Instant::now();
     let mut hue_retry = RetryState::new();
     let mut nanoleaf_retry = RetryState::new();
     let mut pending_commands = PendingCommands {
         desired_running: (!pipeline_should_run).then_some(false),
         ..PendingCommands::default()
     };
-    let mut last_source_poll = tokio::time::Instant::now() - Duration::from_secs(2);
     let mut pipeline_state = if pipeline_should_run {
         PipelineState::Running
     } else {
@@ -1176,46 +1205,33 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
     'sync_loop: while running.load(Ordering::SeqCst) {
         pending_commands.receive(&mut command_rx);
         source_policy.manual_request(pending_commands.manual_running.take());
+        source_policy.observe_display(shared_state.display_off.load(Ordering::Relaxed));
         let loop_start = tokio::time::Instant::now();
         let mut emitted_light_update = false;
 
         watchdog.tick();
 
-        if last_source_poll.elapsed() >= Duration::from_secs(2) {
-            last_source_poll = tokio::time::Instant::now();
-            source_policy.observe(crate::capture_source::current_source().await.compatible());
-        }
-
-        if auto_tv_power && last_tv_power_poll.elapsed() >= Duration::from_secs(2) {
-            last_tv_power_poll = tokio::time::Instant::now();
-            match tv_power::is_active().await {
-                Ok(state @ Some(_)) => {
-                    shared_state.set_tv_power_state(state);
-                    let active = state.unwrap();
-                    let changed = observed_tv_power
-                        .map(|previous| previous != active)
-                        .unwrap_or(!active && pipeline_state == PipelineState::Running);
-                    if changed {
-                        info!(
-                            "TV power changed: {}",
-                            if active { "active" } else { "standby" }
-                        );
-                        if pending_commands.desired_running.is_none()
-                            && !source_policy.manually_stopped()
-                        {
-                            pending_commands.desired_running = Some(active);
-                        }
-                    }
-                    observed_tv_power = Some(active);
-                }
-                Ok(None) => shared_state.set_tv_power_state(None),
-                Err(error) => {
-                    shared_state.set_tv_power_state(None);
-                    if last_tv_power_warning.elapsed() >= Duration::from_secs(30) {
-                        warn!("TV power state unavailable; leaving sync unchanged: {error}");
-                        last_tv_power_warning = tokio::time::Instant::now();
+        let observation = update_tv_observation(&mut tv_events, &shared_state);
+        signal_hold.observe(observation.video.as_deref(), std::time::Instant::now());
+        source_policy.observe(observation.source.compatible());
+        source_policy.observe_display(shared_state.display_off.load(Ordering::Relaxed));
+        if auto_tv_power {
+            if let Some(active) = observation.power.active {
+                let changed = observed_tv_power
+                    .map(|previous| previous != active)
+                    .unwrap_or(!active && pipeline_state == PipelineState::Running);
+                if changed {
+                    info!(
+                        "TV power changed: {}",
+                        if active { "active" } else { "standby" }
+                    );
+                    if pending_commands.desired_running.is_none()
+                        && !source_policy.manually_stopped()
+                    {
+                        pending_commands.desired_running = Some(active);
                     }
                 }
+                observed_tv_power = Some(active);
             }
         }
 
@@ -1226,22 +1242,22 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
         let web_stop_requested = pending_commands.take_stop_if_running(pipeline_state);
 
         // Bridge reads run on their own worker; only current-session results affect output.
-        if hue_active
-            && hue_sync_enabled
-            && !web_stop_requested
-            && !pending_commands.has_management_action()
-        {
-            if let Some(state) = poll_hue_status(&mut hue_status, &config, &mut pending_commands) {
-                if !state.active && hue_dtls.is_some() {
-                    // Ownership loss suspends Hue only; Nanoleaf keeps its own session.
-                    hue_status.blocked = true;
-                }
-                if let Some(ref mut sampler) = hue_sampler {
-                    sampler.set_smoothing_factor(state.smoothing_factor);
-                }
+        if let Some(state) = observe_hue_status(
+            &mut hue_status,
+            &config,
+            &mut pending_commands,
+            hue_active && hue_sync_enabled && !web_stop_requested,
+        ) {
+            if !state.active && hue_dtls.is_some() {
+                // Ownership loss suspends Hue only; Nanoleaf keeps its own session.
+                hue_status.blocked = true;
             }
-        } else {
-            hue_status.request(None);
+            if let Some(ref mut sampler) = hue_sampler {
+                sampler.set_smoothing_factor(state.smoothing_factor);
+            }
+            if let Some(ref mut sampler) = nanoleaf_sampler {
+                sampler.set_smoothing_factor(state.smoothing_factor);
+            }
         }
 
         if hue_status.blocked {
@@ -1266,7 +1282,14 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
             if !capture_faulted {
                 shared_state.set_sync_state(SyncState::Stopping, None);
             }
+            signal_hold.reset();
             release_capture(&mut capture);
+            if let Some(sampler) = &mut hue_sampler {
+                sampler.reset_black_frame();
+            }
+            if let Some(sampler) = &mut nanoleaf_sampler {
+                sampler.reset_black_frame();
+            }
             shared_state
                 .capture_hardware
                 .store(false, Ordering::Relaxed);
@@ -1294,6 +1317,7 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
             }
             color_pipeline.reset();
             output_gate.clear();
+            held_field = None;
             shared_state.capture_source.store(2, Ordering::Relaxed);
             for (device, _, _) in &mut wled_outputs {
                 let black = vec![RgbColor::new(0, 0, 0); device.led_count()];
@@ -1317,23 +1341,31 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
             shared_state
                 .nanoleaf_connected
                 .store(false, Ordering::Relaxed);
-            if source_policy.source_paused() && source_policy.blocked() {
+            if source_policy.source_paused()
+                && source_policy.blocked()
+                && !shared_state.display_off.load(Ordering::Relaxed)
+            {
                 shared_state.set_sync_state(SyncState::UnsupportedSource, Some("Built-in apps and Home are not supported by this capture backend; select HDMI to resume.".into()));
             } else if !capture_faulted {
                 shared_state.set_sync_state(SyncState::Paused, None);
             }
 
             while running.load(Ordering::SeqCst) {
-                tokio::time::sleep(watchdog.pause_poll_period()).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(watchdog.pause_poll_period()) => {},
+                    _ = tv_events.changed() => {},
+                }
                 pending_commands.receive(&mut command_rx);
                 source_policy.manual_request(pending_commands.manual_running.take());
+                source_policy.observe_display(shared_state.display_off.load(Ordering::Relaxed));
                 watchdog.tick();
-                if last_source_poll.elapsed() >= Duration::from_secs(2) {
-                    last_source_poll = tokio::time::Instant::now();
-                    source_policy
-                        .observe(crate::capture_source::current_source().await.compatible());
-                }
-                if source_policy.source_paused() && source_policy.blocked() {
+                let observation = update_tv_observation(&mut tv_events, &shared_state);
+                source_policy.observe(observation.source.compatible());
+                source_policy.observe_display(shared_state.display_off.load(Ordering::Relaxed));
+                if source_policy.source_paused()
+                    && source_policy.blocked()
+                    && !shared_state.display_off.load(Ordering::Relaxed)
+                {
                     shared_state.set_sync_state(SyncState::UnsupportedSource, Some("Built-in apps and Home are not supported by this capture backend; select HDMI to resume.".into()));
                 } else if source_policy.manually_stopped() && !capture_faulted {
                     shared_state.set_sync_state(SyncState::Paused, None);
@@ -1351,7 +1383,6 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
                     auto_tv_power = configured_auto_tv_power;
                     observed_tv_power = None;
                     shared_state.set_tv_power_state(None);
-                    last_tv_power_poll = tokio::time::Instant::now() - Duration::from_secs(2);
                 }
 
                 let mut requested_running = pending_commands.desired_running.take();
@@ -1364,29 +1395,16 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
                 }
                 let mut start_requested =
                     requested_running == Some(true) || source_policy.auto_resume();
-                if auto_tv_power && last_tv_power_poll.elapsed() >= Duration::from_secs(2) {
-                    last_tv_power_poll = tokio::time::Instant::now();
-                    match tv_power::is_active().await {
-                        Ok(state @ Some(_)) => {
-                            shared_state.set_tv_power_state(state);
-                            let active = state.unwrap();
-                            if requested_running.is_none()
-                                && !source_policy.manually_stopped()
-                                && observed_tv_power == Some(false)
-                                && active
-                            {
-                                start_requested = true;
-                            }
-                            observed_tv_power = Some(active);
+                if auto_tv_power {
+                    if let Some(active) = observation.power.active {
+                        if requested_running.is_none()
+                            && !source_policy.manually_stopped()
+                            && observed_tv_power == Some(false)
+                            && active
+                        {
+                            start_requested = true;
                         }
-                        Ok(None) => shared_state.set_tv_power_state(None),
-                        Err(error) => {
-                            shared_state.set_tv_power_state(None);
-                            if last_tv_power_warning.elapsed() >= Duration::from_secs(30) {
-                                warn!("TV power state unavailable; leaving sync paused: {error}");
-                                last_tv_power_warning = tokio::time::Instant::now();
-                            }
-                        }
+                        observed_tv_power = Some(active);
                     }
                 }
                 let app_reactivated = if !start_requested
@@ -1408,6 +1426,7 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
                 // A Stop received during an awaited observation must beat auto-resume.
                 pending_commands.receive(&mut command_rx);
                 source_policy.manual_request(pending_commands.manual_running.take());
+                source_policy.observe_display(shared_state.display_off.load(Ordering::Relaxed));
                 if pending_commands.reconfigure {
                     break;
                 }
@@ -1510,10 +1529,16 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
             if auto_tv_power != live_st.auto_tv_power {
                 auto_tv_power = live_st.auto_tv_power;
                 observed_tv_power = None;
-                last_tv_power_poll = tokio::time::Instant::now() - Duration::from_secs(2);
+            }
+            config.depth_influence = live_st.depth_influence;
+            for zone in &mut config.zones {
+                zone.set_depth_influence(live_st.depth_influence);
             }
             *shared_state.hue_zones.write().unwrap() = config.zones.clone();
             if hue_sync_enabled != live_st.hue_sync_enabled {
+                if let Some(sampler) = &mut hue_sampler {
+                    sampler.reset_black_frame();
+                }
                 hue_status.request(None);
                 hue_sync_enabled = live_st.hue_sync_enabled;
                 hue_status.blocked = hue_status.needs_refresh;
@@ -1529,6 +1554,9 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
             }
 
             if nanoleaf_sync_enabled != live_st.nanoleaf_sync_enabled {
+                if let Some(sampler) = &mut nanoleaf_sampler {
+                    sampler.reset_black_frame();
+                }
                 nanoleaf_sync_enabled = live_st.nanoleaf_sync_enabled;
                 if nanoleaf_sync_enabled && pipeline_state == PipelineState::Running {
                     if let (Some(n_cfg), Some(sampler)) =
@@ -1580,11 +1608,13 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
                     live_st.fall_smoothing_factor,
                 );
                 s.set_strict_blackout(live_st.strict_blackout);
+                s.set_black_frame_timing(live_st.black_frame_hold_ms, live_st.black_frame_fade_ms);
                 s.set_hdr_tone_mapping(live_st.hdr_tone_mapping);
                 s.set_letterbox_detection(live_st.letterbox_detection);
                 s.set_saturation_boost(live_st.saturation_boost);
                 s.set_peak_weight(live_st.peak_weight);
                 s.set_spatial_blend(live_st.spatial_blend);
+                s.set_depth_influence(live_st.depth_influence);
                 s.set_gamma(live_st.gamma);
                 s.set_noise_gate_threshold(live_st.noise_gate_threshold);
                 s.set_max_color_step(live_st.max_color_step);
@@ -1595,6 +1625,7 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
                     live_st.fall_smoothing_factor,
                 );
                 ns.set_strict_blackout(live_st.strict_blackout);
+                ns.set_black_frame_timing(live_st.black_frame_hold_ms, live_st.black_frame_fade_ms);
                 ns.set_hdr_tone_mapping(live_st.hdr_tone_mapping);
                 ns.set_saturation_boost(live_st.saturation_boost);
                 ns.set_brightness_multiplier(
@@ -1630,12 +1661,15 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
                 save_cfg.saturation_boost = live_st.saturation_boost;
                 save_cfg.peak_weight = live_st.peak_weight;
                 save_cfg.spatial_blend = live_st.spatial_blend;
+                save_cfg.depth_influence = live_st.depth_influence;
                 save_cfg.gamma = live_st.gamma;
                 save_cfg.noise_gate_threshold = live_st.noise_gate_threshold;
                 save_cfg.smoothing_factor = live_st.smoothing_factor;
                 save_cfg.rise_smoothing_factor = live_st.rise_smoothing_factor;
                 save_cfg.fall_smoothing_factor = live_st.fall_smoothing_factor;
                 save_cfg.strict_blackout = live_st.strict_blackout;
+                save_cfg.black_frame_hold_ms = live_st.black_frame_hold_ms;
+                save_cfg.black_frame_fade_ms = live_st.black_frame_fade_ms;
                 save_cfg.use_xy_gamut = live_st.use_xy_gamut;
                 save_cfg.letterbox_detection = live_st.letterbox_detection;
                 save_cfg.hdr_tone_mapping = live_st.hdr_tone_mapping;
@@ -1689,9 +1723,12 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
                     config.entertainment_configuration_id = Some(area.configuration_id);
                     config.hue_bridge_id = Some(area.bridge_id.clone());
                     config.hue_bridge_certificate_sha256 = Some(area.certificate_sha256);
-                    config.zones = area.zones;
-                    *shared_state.hue_zones.write().unwrap() = config.zones.clone();
                     let live_st = shared_state.current_settings.read().unwrap().clone();
+                    config.zones = area.zones;
+                    for zone in &mut config.zones {
+                        zone.set_depth_influence(live_st.depth_influence);
+                    }
+                    *shared_state.hue_zones.write().unwrap() = config.zones.clone();
                     hue_sampler = Some(ZoneSampler::new(
                         config.zones.clone(),
                         live_st.smoothing_factor,
@@ -1706,6 +1743,10 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
                             live_st.fall_smoothing_factor,
                         );
                         sampler.set_strict_blackout(live_st.strict_blackout);
+                        sampler.set_black_frame_timing(
+                            live_st.black_frame_hold_ms,
+                            live_st.black_frame_fade_ms,
+                        );
                         sampler.set_peak_weight(live_st.peak_weight);
                         sampler.set_spatial_blend(live_st.spatial_blend);
                         sampler.set_gamma(live_st.gamma);
@@ -1816,6 +1857,7 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
 
         // 4. Check for pipeline restart request from Web UI
         if std::mem::take(&mut pending_commands.reconfigure) {
+            signal_hold.reset();
             info!("Device credentials saved; restarting daemon to load the new configuration.");
             break;
         }
@@ -1832,6 +1874,12 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
                 shared_state.set_sync_state(SyncState::Stopping, None);
             }
             release_capture(&mut capture);
+            if let Some(sampler) = &mut hue_sampler {
+                sampler.reset_black_frame();
+            }
+            if let Some(sampler) = &mut nanoleaf_sampler {
+                sampler.reset_black_frame();
+            }
             shared_state
                 .capture_hardware
                 .store(false, Ordering::Relaxed);
@@ -1840,11 +1888,19 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
             }
             pending_commands.receive(&mut command_rx);
             source_policy.manual_request(pending_commands.manual_running.take());
-            source_policy.observe(crate::capture_source::current_source().await.compatible());
-            last_source_poll = tokio::time::Instant::now();
+            source_policy.observe_display(shared_state.display_off.load(Ordering::Relaxed));
+            let latest = update_tv_observation(&mut tv_events, &shared_state);
+            source_policy.observe(latest.source.compatible());
+            let power_inactive = auto_tv_power && latest.power.active == Some(false);
+            if power_inactive {
+                observed_tv_power = Some(false);
+                pending_commands.desired_running = Some(false);
+            }
             pending_commands.receive(&mut command_rx);
             source_policy.manual_request(pending_commands.manual_running.take());
+            source_policy.observe_display(shared_state.display_off.load(Ordering::Relaxed));
             if pending_commands.capture_restart_cancelled()
+                || power_inactive
                 || source_policy.blocked()
                 || source_policy.manually_stopped()
             {
@@ -1858,6 +1914,7 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
             using_histogram = false;
             color_pipeline.reset();
             output_gate.clear();
+            held_field = None;
             capture_recovery = CaptureRecovery::default();
             capture_retry.success();
             media_class = PlaybackClass::Unknown;
@@ -1908,9 +1965,8 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
         }
 
         // In auto FPS mode, dynamically update cadence if TV source rate changed (e.g. film started)
-        if config.fps == 0 && last_source_fps_poll.elapsed() >= Duration::from_secs(2) {
-            last_source_fps_poll = tokio::time::Instant::now();
-            if let Some(new_fps) = detect_source_fps().await {
+        if config.fps == 0 {
+            if let Some(new_fps) = tv_events::frame_rate(observation.video.as_deref()) {
                 let clamped = new_fps.clamp(20.0, 60.0);
                 if (clamped - target_fps).abs() > 0.5 {
                     target_fps = clamped;
@@ -1980,6 +2036,7 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
                 .store(false, Ordering::Relaxed);
             color_pipeline.reset();
             output_gate.clear();
+            held_field = None;
         }
         if needs_histogram {
             if !using_histogram {
@@ -1994,6 +2051,7 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
                 using_histogram = true;
                 color_pipeline.reset();
                 output_gate.clear();
+                held_field = None;
                 histogram_black_sent = false;
                 last_histogram_valid = None;
                 info!("DRM-first source selected: LG histogram; releasing frame capture");
@@ -2137,6 +2195,7 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
             using_histogram = false;
             color_pipeline.reset();
             output_gate.clear();
+            held_field = None;
             histogram_black_sent = false;
             last_histogram_valid = None;
             capture = create_capture(config.capture_width, config.capture_height);
@@ -2171,16 +2230,55 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
         }
 
         let hardware_frame = capture.is_real_hardware();
+        capture.set_nv12_stream(&shared_state.nv12_stream);
+        shared_state
+            .nv12_supported
+            .store(capture.supports_nv12_stream(), Ordering::Relaxed);
         match capture.acquire_frame() {
             Ok(frame) => {
                 if hardware_frame {
                     shared_state.preview.publish(&frame);
+                    shared_state.stream_frames.publish(&frame);
                     capture_recovery.frame_received(std::time::Instant::now());
                     shared_state.set_sync_state(SyncState::Running, None);
                 }
-                // Processing is independent of which outputs are enabled.
-                // A synthetic MockCapture is never published to real lights.
-                if hardware_frame {
+                let holding_transition = signal_hold.pending()
+                    && calibration_pattern(&shared_state).is_none()
+                    && signal_hold.hold_frame(
+                        !hardware_frame
+                            || color::black_frame::is_black_frame(
+                                frame.data,
+                                frame.width,
+                                frame.height,
+                            ),
+                        std::time::Instant::now(),
+                    );
+                if holding_transition {
+                    // Replay only this running session's last field. Never feed held
+                    // colours back into sampling or smoothing history.
+                    if let Some(field) = held_field.as_ref() {
+                        let settings = shared_state.current_settings.read().unwrap().clone();
+                        let mut fanout = OutputFanout {
+                            field,
+                            config: &config,
+                            settings: &settings,
+                            shared: &shared_state,
+                            wled: &mut wled_outputs,
+                            hue_transport: &mut hue_dtls,
+                            hue_packets: &mut hue_packet_builder,
+                            nanoleaf_transport: &mut nanoleaf_streamer,
+                            nanoleaf_layout: &nanoleaf_sampler,
+                            hue_enabled: hue_active && hue_sync_enabled && !hue_status.blocked,
+                            nanoleaf_enabled: nanoleaf_active && nanoleaf_sync_enabled,
+                            hue_retry: &mut hue_retry,
+                            nanoleaf_retry: &mut nanoleaf_retry,
+                            gate: &mut output_gate,
+                        };
+                        emitted_light_update = fanout.publish();
+                    }
+                } else if hardware_frame {
+                    // Processing is independent of which outputs are enabled.
+                    // A synthetic MockCapture is never published to real lights.
                     match color_pipeline.frame(frame.data, frame.width, frame.height, frame.is_bgra)
                     {
                         Ok(field) => {
@@ -2202,6 +2300,9 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
                                 gate: &mut output_gate,
                             };
                             emitted_light_update = fanout.publish();
+                            let mut field = field;
+                            field.scene_cut = false;
+                            held_field = Some(field);
                         }
                         Err(error) => {
                             warn!("Rejected malformed capture sample: {error:#}");
@@ -2212,7 +2313,9 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
             }
             Err(e) => {
                 shared_state.set_sync_state(SyncState::Recovering, Some(e.to_string()));
-                let delay = match capture_recovery.failed(&e) {
+                let delay = match capture_recovery
+                    .failed(&e, signal_hold.active(std::time::Instant::now()))
+                {
                     RecoveryAction::Retry => {
                         if !runtime::wait_for_capture_retry(frame_interval, &shutdown).await {
                             break 'sync_loop;
@@ -2244,10 +2347,11 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
                     .capture_hardware
                     .store(false, Ordering::Relaxed);
 
-                // Clear/black out Nanoleaf during video transition
-                if let Some(ref mut ns) = nanoleaf_streamer {
-                    let black = vec![RgbColor::new(0, 0, 0); ns.panel_count()];
-                    let _ = ns.send_frame(&black, 0);
+                if !signal_hold.active(std::time::Instant::now()) {
+                    if let Some(ref mut ns) = nanoleaf_streamer {
+                        let black = vec![RgbColor::new(0, 0, 0); ns.panel_count()];
+                        let _ = ns.send_frame(&black, 0);
+                    }
                 }
 
                 if !runtime::wait_for_capture_retry(delay, &shutdown).await {
@@ -2256,11 +2360,19 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
                 watchdog.tick();
                 pending_commands.receive(&mut command_rx);
                 source_policy.manual_request(pending_commands.manual_running.take());
-                source_policy.observe(crate::capture_source::current_source().await.compatible());
-                last_source_poll = tokio::time::Instant::now();
+                source_policy.observe_display(shared_state.display_off.load(Ordering::Relaxed));
+                let latest = update_tv_observation(&mut tv_events, &shared_state);
+                source_policy.observe(latest.source.compatible());
+                let power_inactive = auto_tv_power && latest.power.active == Some(false);
+                if power_inactive {
+                    observed_tv_power = Some(false);
+                    pending_commands.desired_running = Some(false);
+                }
                 pending_commands.receive(&mut command_rx);
                 source_policy.manual_request(pending_commands.manual_running.take());
+                source_policy.observe_display(shared_state.display_off.load(Ordering::Relaxed));
                 if pending_commands.capture_restart_cancelled()
+                    || power_inactive
                     || source_policy.blocked()
                     || source_policy.manually_stopped()
                 {
@@ -2272,7 +2384,11 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
 
                 // Auto-adapt to new source refresh rate if enabled
                 if config.fps == 0 {
-                    if let Some(new_fps) = detect_source_fps().await {
+                    if let Some(new_fps) = tv_events::frame_rate(
+                        update_tv_observation(&mut tv_events, &shared_state)
+                            .video
+                            .as_deref(),
+                    ) {
                         let clamped = new_fps.clamp(20.0, 60.0);
                         if (clamped - target_fps).abs() > 0.5 {
                             target_fps = clamped;
@@ -2331,7 +2447,11 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
     signal_task.abort();
     let _ = signal_task.await;
     pending_commands.shutdown(command_rx);
+    tv_events.close().await;
     web_shutdown.cancel();
+    if let Some(task) = mqtt_task {
+        let _ = task.await;
+    }
     if let Some(tasks) = web_tasks {
         tasks.close();
         tasks.wait().await;
@@ -2339,6 +2459,28 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
 
     info!("lg-hue-sync terminated cleanly.");
     Ok(())
+}
+
+fn update_tv_observation(
+    events: &mut tv_events::TvEvents,
+    shared: &SharedState,
+) -> tv_events::Snapshot {
+    let snapshot = events.snapshot();
+    shared.set_tv_power_state(snapshot.power.active);
+    if let (Some(enabled), Some(received_at)) =
+        (snapshot.power.display_enabled, snapshot.power_received_at)
+    {
+        shared.observe_display_power(enabled, received_at);
+    }
+    let mut video = shared.video_status.write().unwrap();
+    if match (&*video, &snapshot.video) {
+        (Some(previous), Some(current)) => !Arc::ptr_eq(previous, current),
+        (None, None) => false,
+        _ => true,
+    } {
+        *video = snapshot.video.clone();
+    }
+    snapshot
 }
 
 async fn run_test_pattern(config_path: PathBuf) -> Result<()> {
@@ -3160,6 +3302,35 @@ impl WatchdogHeartbeat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn management_updates_keep_hue_subscription_until_output_stops() {
+        let events = hue::events::HueEvents::new(
+            |_| anyhow::bail!("unexpected snapshot"),
+            |_| anyhow::bail!("unexpected connection"),
+        )
+        .unwrap();
+        let mut worker = HueStatus {
+            events,
+            enabled: true,
+            blocked: false,
+            needs_refresh: false,
+        };
+        let config = Config::new_default("", "", "", "");
+        let mut commands = PendingCommands::default();
+        commands.save_config.push(tokio::sync::oneshot::channel().0);
+        assert!(observe_hue_status(&mut worker, &config, &mut commands, true).is_none());
+        assert!(
+            worker.enabled,
+            "management work must not restart Hue observation"
+        );
+        assert!(!worker.blocked && !commands.sync_bridge);
+        observe_hue_status(&mut worker, &config, &mut commands, false);
+        assert!(
+            !worker.enabled,
+            "stopping output must still cancel observation"
+        );
+    }
 
     #[test]
     fn duplicate_output_frames_are_suppressed_but_meaningful_changes_pass() {
