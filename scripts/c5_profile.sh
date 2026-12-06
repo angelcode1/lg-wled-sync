@@ -119,7 +119,7 @@ launch)
     exit 3
   fi
   "${SSH[@]}" "sleep 5 | luna-send -i -f luna://com.webos.applicationManager/launch '{\"id\":\"org.webosbrew.histogramhyperion\",\"params\":{\"action\":\"calibrate\"}}'" | tee "$OUT/launch.txt"
-  echo 'Use TV remote to choose Calibration > Start Auto Calibration if needed.'
+  echo 'On HyperDRM 0.15.12 choose Measure LED positions, then save and validate the profile.'
   ;;
 fetch)
   if ! "${SSH[@]}" 'test -s /media/developer/apps/usr/palm/services/org.webosbrew.histogramhyperion.service/calibration.json'; then

@@ -1231,6 +1231,9 @@
       if (isSyncing) {
         dot.className = 'status-dot active';
         sub.innerText = 'TV ' + tvPower + ' · Processing ' + data.fps.toFixed(1) + ' Hz; lights ' + data.light_update_fps.toFixed(1) + ' updates/s';
+        if (data.capture_source === 'histogram' && data.histogram_profile === 'average') {
+          sub.innerText += ' · All LEDs share the average colour. For spatial lighting, import a measured profile for this TV.';
+        }
         btn.className = 'power-btn active';
         btnText.innerText = 'Screen sync';
       } else {

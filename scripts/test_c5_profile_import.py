@@ -44,6 +44,29 @@ class ProfileTests(unittest.TestCase):
             with self.subTest(bad=bad),self.assertRaises(ValueError):
                 convert(dict(self.data,points=points),self.model)
 
+    def test_measured_profile_uses_response_identity_even_with_old_rim_points(self):
+        rows = [[int(col == index % 16) * 1000 for col in range(16)] for index in range(33)]
+        for kind in ("measured", "auto"):
+            data = dict(self.data, profile=kind, responseModel=self.model, response=rows,
+                        model="OLD.RIM.MODEL")
+            result = convert(data, self.model)["histogram"]
+            self.assertEqual(result, {"profile": "measured", "model": self.model, "response": rows})
+            with self.assertRaisesRegex(ValueError, "responseModel"):
+                convert(dict(data, responseModel="OLED55C5PSA"), self.model)
+
+    def test_rejects_invalid_or_non_spatial_measured_response(self):
+        rows = [[int(col == index % 16) for col in range(16)] for index in range(33)]
+        for invalid in (rows[:-1], rows[:1] * 28 + rows[28:],
+                        [[0] * 16] + rows[1:], [[True] * 16] + rows[1:],
+                        [[1001] * 16] + rows[1:], [[1] * 15] + rows[1:]):
+            with self.assertRaises(ValueError):
+                convert({"profile": "measured", "responseModel": self.model,
+                         "response": invalid}, self.model)
+
+    def test_does_not_silently_flatten_rectangle_geometry(self):
+        with self.assertRaisesRegex(ValueError, "rectangle geometry"):
+            convert(dict(self.data, geometry="rectangles"), self.model)
+
     def test_cli_fragment(self):
         with tempfile.TemporaryDirectory() as folder:
             source=Path(folder)/"calibration.json"

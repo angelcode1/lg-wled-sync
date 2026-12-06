@@ -16,6 +16,7 @@ Native ambient-light synchronization for rooted LG webOS TVs. A Rust daemon capt
 - Nanoleaf 4D UDP streaming with 40-panel corner, direction, and offset alignment.
 - Independent Hue/Nanoleaf controls; TV sleep/wake following can be automatic or manual.
 - Letterbox-aware sampling, an optional legacy midtone lift, OLED black gating, smoothing, and bounded scene changes.
+- WLED realtime UDP output and model-bound HyperDRM 0.15.12 LED-position profiles. See the [C5 calibration and compatibility notes](docs/LG_C5_CALIBRATION.md).
 - Responsive dashboard at `http://<tv-ip>:8088/` with system, dark, and light themes.
 
 ## Limits and safety

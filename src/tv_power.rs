@@ -19,8 +19,8 @@ pub async fn is_active() -> Result<Option<bool>> {
 
 fn parse_state(state: &str) -> Option<bool> {
     match state.trim().to_ascii_lowercase().as_str() {
-        "active" | "on" => Some(true),
-        "active standby" | "standby" | "suspend" | "screen off" | "off" | "screen saver" => {
+        "active" | "on" | "screen on" | "screen saver" => Some(true),
+        "active standby" | "standby" | "suspend" | "screen off" | "off" | "power off" => {
             Some(false)
         }
         _ => None,
@@ -33,9 +33,16 @@ mod tests {
 
     #[test]
     fn maps_known_webos_power_states_and_preserves_unknown() {
-        assert_eq!(parse_state("Active"), Some(true));
-        assert_eq!(parse_state("on"), Some(true));
-        for state in ["Active Standby", "Suspend", "Screen Off", "off"] {
+        for state in ["Active", "on", "Screen On", "Screen Saver"] {
+            assert_eq!(parse_state(state), Some(true));
+        }
+        for state in [
+            "Active Standby",
+            "Suspend",
+            "Screen Off",
+            "Power Off",
+            "off",
+        ] {
             assert_eq!(parse_state(state), Some(false));
         }
         assert_eq!(parse_state("unrecognized"), None);

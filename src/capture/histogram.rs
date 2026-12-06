@@ -456,13 +456,14 @@ impl Drop for HistogramCapture {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default, utoipa::ToSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Profile {
     #[default]
     Average,
     G4,
     Custom,
+    Measured,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RimPoint {
@@ -477,6 +478,9 @@ pub struct HistogramSettings {
     /// Custom mappings without a model identity are rejected.
     pub model: Option<String>,
     pub points: Vec<RimPoint>,
+    /// HyperDRM 0.15.12 wizard rows: seven anchors per edge, then five interior probes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub response: Vec<[u16; 16]>,
 }
 impl Default for HistogramSettings {
     fn default() -> Self {
@@ -484,6 +488,7 @@ impl Default for HistogramSettings {
             profile: Profile::Average,
             model: None,
             points: Vec::new(),
+            response: Vec::new(),
         }
     }
 }
@@ -495,13 +500,27 @@ fn valid_model_name(model: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
 }
 
+// The grid and LED layout pass samples projected onto the screen rim.
+fn perimeter_position(p: &Point) -> f32 {
+    let t = if p.y <= 0.00001 {
+        p.x
+    } else if p.x >= 0.99999 {
+        1.0 + p.y
+    } else if p.y >= 0.99999 {
+        3.0 - p.x
+    } else {
+        4.0 - p.y
+    };
+    t.rem_euclid(4.0)
+}
+
 impl HistogramSettings {
     /// Source-specific spatial maps are not interchangeable across TVs.
     /// A missing model from Luna is not evidence of a match.
     pub fn matches_tv_model(&self, current: Option<&str>) -> bool {
         match self.profile {
             Profile::Average => true,
-            Profile::Custom => self
+            Profile::Custom | Profile::Measured => self
                 .model
                 .as_deref()
                 .zip(current)
@@ -519,6 +538,16 @@ impl HistogramSettings {
     }
 
     pub fn validate(&self) -> bool {
+        if self.profile == Profile::Measured {
+            return self.model.as_deref().is_some_and(valid_model_name)
+                && self.response.len() == 33
+                && self.response.iter().all(|row| {
+                    row.iter().all(|&weight| weight <= 1000) && row.iter().any(|&weight| weight > 0)
+                })
+                && self.response[1..28]
+                    .iter()
+                    .any(|row| row != &self.response[0]);
+        }
         if self.profile == Profile::Custom {
             if !(4..=16).contains(&self.points.len()) {
                 return false;
@@ -566,6 +595,9 @@ impl HistogramSettings {
             );
             return Ok(vec![average; pixels.len()]);
         }
+        if self.profile == Profile::Measured {
+            return Ok(pixels.iter().map(|p| self.measured_color(rgb, p)).collect());
+        }
         const G4: [(f32, u8); 10] = [
             (0.20784314, 7),
             (0.31764707, 3),
@@ -589,17 +621,7 @@ impl HistogramSettings {
         Ok(pixels
             .iter()
             .map(|p| {
-                // Edge parameter t follows HyperDRM's clockwise normalized
-                // perimeter: top x, right 1+y, bottom 3-x, left 4-y.
-                let t = if p.y <= 0.00001 {
-                    p.x
-                } else if p.x >= 0.99999 {
-                    1.0 + p.y
-                } else if p.y >= 0.99999 {
-                    3.0 - p.x
-                } else {
-                    4.0 - p.y
-                };
+                let t = perimeter_position(p);
                 let right = points.iter().position(|&(pos, _)| pos > t).unwrap_or(0);
                 let left = (right + points.len() - 1) % points.len();
                 let mut span = points[right].0 - points[left].0;
@@ -620,6 +642,78 @@ impl HistogramSettings {
             })
             .collect())
     }
+
+    // HyperDRM's measured LED layout uses the two strongest interpolated
+    // region responses. Bottom anchors run left to right, left anchors top to bottom.
+    fn measured_color(&self, rgb: &[RgbColor; 16], point: &Point) -> RgbColor {
+        const ANCHORS: [f32; 7] = [0.1, 0.25, 0.375, 0.5, 0.625, 0.75, 0.9];
+        let perimeter = perimeter_position(point);
+        let edge = perimeter as usize;
+        let offset = perimeter.fract();
+        let position = if edge >= 2 { 1.0 - offset } else { offset };
+        let position = position.clamp(ANCHORS[0], ANCHORS[6]);
+        let right = ANCHORS.partition_point(|&a| a < position).max(1);
+        let ratio = (position - ANCHORS[right - 1]) / (ANCHORS[right] - ANCHORS[right - 1]);
+        let row = edge * ANCHORS.len() + right - 1;
+        let mut first = (0, 0.0);
+        let mut second = (0, 0.0);
+        for (i, (&left, &right)) in self.response[row]
+            .iter()
+            .zip(&self.response[row + 1])
+            .enumerate()
+        {
+            let weight = (1.0 - ratio) * f32::from(left) + ratio * f32::from(right);
+            if weight > first.1 {
+                second = first;
+                first = (i, weight);
+            } else if weight > second.1 {
+                second = (i, weight);
+            }
+        }
+        let a = rgb[first.0];
+        let b = rgb[second.0];
+        let blend = |a: u8, b: u8| {
+            ((first.1 * f32::from(a) + second.1 * f32::from(b)) / (first.1 + second.1)).round()
+                as u8
+        };
+        RgbColor::new(blend(a.r, b.r), blend(a.g, b.g), blend(a.b, b.b))
+    }
+}
+
+/// Deterministic target-side check of the same response mapper used by the daemon.
+pub fn check_measured_layout() -> Result<()> {
+    let mut response = vec![[0; 16]; 33];
+    for (i, row) in response.iter_mut().enumerate() {
+        // Give the first and last anchors on each side different colours.
+        let region = if i < 28 {
+            2 * (i / 7) + usize::from(i % 7 >= 3)
+        } else {
+            8
+        };
+        row[region] = 1000;
+    }
+    let profile = HistogramSettings {
+        profile: Profile::Measured,
+        model: Some("layout-fixture".into()),
+        response,
+        ..Default::default()
+    };
+    let mut colors = [RgbColor::new(0, 0, 0); 16];
+    for (i, color) in colors[..8].iter_mut().enumerate() {
+        *color = RgbColor::new(20 * i as u8, 0, 0);
+    }
+    let points = [
+        Point { x: 0.4375, y: 0.0 }, // halfway between top anchors three and four
+        Point { x: 1.0, y: 0.9 },
+        Point { x: 0.1, y: 1.0 },
+        Point { x: 0.0, y: 0.9 },
+    ];
+    let actual = profile.map_leds(&colors, &points)?;
+    let expected = [10, 60, 80, 140].map(|r| RgbColor::new(r, 0, 0));
+    if actual != expected {
+        bail!("measured layout mismatch: got {actual:?}, expected {expected:?}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -654,6 +748,7 @@ mod tests {
             profile: Profile::Custom,
             model: Some("OLED65C5PSA".to_string()),
             points,
+            ..Default::default()
         };
         assert!(cfg.validate());
         assert!(cfg.matches_tv_model(Some("OLED65C5PSA")));
@@ -672,6 +767,34 @@ mod tests {
         assert!(!g4.matches_tv_model(Some("OLED65C5PSA")));
         assert!(g4.matches_tv_model(Some("OLED65G4PSA")));
         assert!(HistogramSettings::default().matches_tv_model(None));
+    }
+
+    #[test]
+    fn measured_layout_exercises_four_edges_and_blending() {
+        check_measured_layout().unwrap();
+    }
+
+    #[test]
+    fn measured_profile_requires_spatial_data_and_exact_identity() {
+        let mut cfg = HistogramSettings {
+            profile: Profile::Measured,
+            model: Some("OLED42C5PSA".into()),
+            response: vec![[1; 16]; 33],
+            ..Default::default()
+        };
+        cfg.response[32][0] = 2;
+        assert!(!cfg.validate()); // interior variation alone cannot locate an edge
+        cfg.response[0][0] = 2;
+        assert!(cfg.validate());
+        assert!(cfg.matches_tv_model(Some("OLED42C5PSA")));
+        assert!(!cfg.matches_tv_model(Some("OLED65C6PSA")));
+        assert!(!cfg.matches_tv_model(None));
+        cfg.response[32] = [0; 16];
+        assert!(!cfg.validate());
+        cfg.response[32][3] = 1001;
+        assert!(!cfg.validate());
+        cfg.response.pop();
+        assert!(!cfg.validate());
     }
 
     #[test]
@@ -706,7 +829,7 @@ mod tests {
         let broken = HistogramSettings {
             profile: Profile::Custom,
             model: Some("OLED65C5PSA".to_string()),
-            points: vec![],
+            ..Default::default()
         };
         assert!(broken.map_leds(&samples, &[]).is_err());
     }

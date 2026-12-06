@@ -1,6 +1,7 @@
 use super::diagnostics::{self, Diagnostics};
 use super::preview::{self, PreviewFrame, PreviewState};
 use crate::{
+    capture::histogram::Profile,
     color::RgbColor,
     config::{Config, LightZone, NanoleafAlignment, NanoleafConfig, PresetTuning},
     hue, nanoleaf,
@@ -358,6 +359,7 @@ pub struct SharedState {
     pub capture_hardware: AtomicBool,
     /// 0: frame, 1: populated histogram, 2: histogram waiting/blackout.
     pub capture_source: AtomicU32,
+    pub histogram_profile: Profile,
     /// 0: unknown, 1: clear, 2: protected. Resource classifier is TV-specific.
     pub playback_class: AtomicU32,
     /// 0 = unknown, 1 = active, 2 = standby/off.
@@ -403,6 +405,7 @@ impl SharedState {
             wled_count: AtomicU32::new(0),
             capture_hardware: AtomicBool::new(false),
             capture_source: AtomicU32::new(0),
+            histogram_profile: Profile::default(),
             playback_class: AtomicU32::new(0),
             tv_power_state: AtomicU32::new(0),
             capture_resolution: RwLock::new(capture_res),
@@ -599,6 +602,8 @@ struct StatusResponse {
     wled_last_send_ok: bool,
     capture_hardware: bool,
     capture_source: &'static str,
+    /// Configured spatial mapping, used when the capture source is a populated histogram.
+    histogram_profile: Profile,
     playback_class: &'static str,
     capture_resolution: String,
     settings: LiveSettings,
@@ -911,6 +916,7 @@ async fn status(State(state): State<AppState>) -> Json<StatusResponse> {
         wled_outputs: shared.wled_count.load(Ordering::Relaxed),
         wled_last_send_ok: shared.wled_last_send_ok.load(Ordering::Relaxed),
         capture_hardware: shared.capture_hardware.load(Ordering::Relaxed),
+        histogram_profile: shared.histogram_profile,
         capture_source: match shared.capture_source.load(Ordering::Relaxed) {
             1 => "histogram",
             2 => "histogram-waiting",

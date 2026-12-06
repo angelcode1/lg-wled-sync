@@ -1,7 +1,17 @@
 # LG C5 histogram colour-profile collection
 
-Use the built-in HyperDRM 0.13.0 calibration wizard from the user-supplied HyperDRM source (app/wizard.js, app/calibration.js).
-**The C5 has no verified measured profile in the repository. Do not substitute the LG G4 profile.**
+The current importer supports HyperDRM 0.15.12 measured LED positions and legacy custom rim anchors. The daemon uses the measured layout's two strongest region responses at each edge position. It projects those colours onto the shared grid for WLED, Hue and Nanoleaf. HyperDRM's sparse-accent fitting, rectangle renderer and receiver transports are outside this integration.
+
+**OLED42C5PSA.AAUQLJD on 33.00.71:** the fork fingerprints a vendor library whose histogram initializer returns 7 and whose getter produces no bins. A calibration file cannot supply missing measurements. Check the library and run the software mapping check before attempting calibration on another build.
+
+```sh
+sha256sum /usr/lib/libvtcapture.so.1
+./lg-hue-sync test-measured-layout
+```
+
+The known stub has SHA-256 `6483fc0b82a9da6f65e11e85f9dc43bb163de80fe2c3c84b84afa251b0f6892c`. A different digest only identifies a different binary. The layout check runs entirely on synthetic data and prints `PASS measured-layout` on success. To verify the TV-to-WLED path separately, use `./lg-hue-sync test-wled --host "$WLED_IP" --led-count "$LED_COUNT"` and watch the strip cycle through dim red, green, blue and black.
+
+Upstream reference: [HyperDRM 0.15.12 and the subsequent C6 compatibility report](https://github.com/matze19999/HyperDRM/tree/5efcb735d55dcefd1a624baf06a7d9f6f2e44291). The reported C6 profile belongs to that TV.
 
 ## Confirmed C5 Luna invocation
 
@@ -51,7 +61,6 @@ availability and Luna exit codes, and can copy the LG library for offline
 ELF inspection on a Mac without modifying the TV:
 
 ```bash
-git checkout feature/vendor-neutral-wled-drm-first
 TV_HOST=192.168.8.184
 bash scripts/c5_profile.sh "$TV_HOST" preflight
 bash scripts/c5_profile.sh "$TV_HOST" pull-lib
@@ -83,24 +92,18 @@ unavailable `readelf` or `luna-send` from an API actually missing on C5.
     ssh root@$TV_IP "luna-send -n 1 luna://org.webosbrew.histogramhyperion.service/status '{}'"
     ssh root@$TV_IP "luna-send -n 1 luna://com.webos.applicationManager/launch '{\"id\":\"org.webosbrew.histogramhyperion\",\"params\":{\"action\":\"calibrate\"}}'"
 
-Install HyperDRM 0.13.0 and elevate its own service through Homebrew before starting if it is not present.
+On a TV with functioning histogram capture, the following workflow uses HyperDRM 0.15.12 with its service elevated through Homebrew.
 HyperDRM's Start and calibration wizard also require a reachable Hyperion or HyperHDR JSON TCP receiver (normally port 19444) configured in HyperDRM's Receiver tab. WLED alone does not implement that JSON service; use an existing receiver or run a temporary receiver on your PC for the calibration session. The same receiver is needed for visual LED validation.
 Stop any competing lg-wled-sync, lg-hue-sync or PicCap capture before starting.
 
-Use the TV remote to open HyperDRM > Calibration > Start Auto Calibration. The wizard
-plays a real 4-second black baseline and 32 perimeter patches for 2 seconds each
-(approximately 70 seconds) and samples the 16 native LG histogram regions.
-Keep the video full-screen without picture scaling. Save the proposed profile,
-then run Validate profile; expected corners are red TL, green TR, blue BR, yellow BL.
-Failure to find reliable regions on each edge means retain the default average profile.
+For a new measurement, open **Set up spatial lighting → Measure LED positions**. Save the accepted measurement and use **Validate profile** to check the four corners. The importer checks the exact `responseModel` and the 33 × 16 response matrix. The 28 edge rows drive the measured layout. The remaining five interior rows are validated and preserved. For a legacy rim profile, choose **Measure rim anchors** and select rim geometry.
 
 ## Fetch the resulting saved calibration
 
     ssh root@$TV_IP 'cat /media/developer/apps/usr/palm/services/org.webosbrew.histogramhyperion.service/calibration.json' > lg-c5-calibration.json
     ssh root@$TV_IP "luna-send -n 1 luna://org.webosbrew.histogramhyperion.service/status '{}'" > lg-c5-status.txt
 
-Convert the measured 4-16 sorted rim points (positions 0..4, region indexes 0..15)
-into the existing Rust config's histogram.profile=custom and histogram.points fields.
+Convert the saved file with `python3 scripts/c5_profile_import.py lg-c5-calibration.json --model "$MODEL"`, using the exact TV model. The generated fragment contains either `histogram.profile=measured` and the response matrix, or `histogram.profile=custom` and 4–16 sorted rim points.
 Keep the exact modelName stored alongside the measured profile; do not apply it
 to other TVs. The Rust runtime now enforces model identity for custom spatial mappings.
 
@@ -130,15 +133,14 @@ These do not validate our Rust fork or the C5's native device behaviour.
 ## Model-bound import (2026 development branch)
 
 The fork now enforces a model guard before using spatial histogram mappings:
-- The saved HyperDRM calibration must contain the exact `model` returned by the C5 system property endpoint.
+- The saved calibration must match the TV model in `responseModel` for measured LED positions, or `model` for custom rim points.
 - A custom profile needs at least 4 measured points covering all four screen edges.
 - The runtime reads the TV model via `getSystemInfo` and refuses mismatched/unknown custom or G4 spatial mappings rather than borrowing the G4 profile.
-- The default averaged-colour histogram profile remains usable if the C5 has not been calibrated.
+- Average mode produces one colour across the strip when the TV supplies valid histogram samples.
 
 The repo contains a preflight/measurement helper and an importer:
 
 ```bash
-git checkout feature/vendor-neutral-wled-drm-first
 export TV_HOST=192.168.8.X    # replace with actual LG C5 IP
 bash scripts/c5_profile.sh "$TV_HOST" preflight
 bash scripts/c5_profile.sh "$TV_HOST" record  # Terminal A; samples status

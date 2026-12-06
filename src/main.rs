@@ -72,6 +72,15 @@ enum Commands {
         #[arg(short, long, default_value = "config.json")]
         config: PathBuf,
     },
+    /// Send dim red, green, blue, then black to one WLED controller without TV capture
+    TestWled {
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        led_count: usize,
+        #[arg(long, default_value_t = output::wled::DEFAULT_PORT)]
+        port: u16,
+    },
     /// Run screen capture only and log sampled zone colors to console
     TestCapture {
         #[arg(short, long, default_value = "config.json")]
@@ -80,6 +89,8 @@ enum Commands {
         #[arg(long)]
         raw_nv12_stats: bool,
     },
+    /// Check the measured layout with synthetic colours, without opening capture or light output
+    TestMeasuredLayout,
     /// Explicit, bounded native LG histogram probe; no config or light output
     TestHistogram {
         /// Confirm that this test temporarily initializes the LG VT histogram device
@@ -235,10 +246,36 @@ async fn main() -> Result<()> {
         Commands::Run { config } => run_daemon(config).await,
         Commands::TestPattern { config } => run_test_pattern(config).await,
         Commands::TestNanoleaf { config } => run_test_nanoleaf(config).await,
+        Commands::TestWled {
+            host,
+            port,
+            led_count,
+        } => {
+            let mut device = WledUdpStreamer::new(&host, port, led_count)?;
+            for (name, color) in [
+                ("red", RgbColor::new(48, 0, 0)),
+                ("green", RgbColor::new(0, 48, 0)),
+                ("blue", RgbColor::new(0, 0, 48)),
+                ("black", RgbColor::new(0, 0, 0)),
+            ] {
+                device.send(&LightFrame {
+                    colors: &vec![color; led_count],
+                    source: ColorSource::Frame,
+                })?;
+                println!("Sent {name} to {} ({led_count} LEDs)", device.target());
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Ok(())
+        }
         Commands::TestCapture {
             config,
             raw_nv12_stats,
         } => run_test_capture(config, raw_nv12_stats).await,
+        Commands::TestMeasuredLayout => {
+            capture::histogram::check_measured_layout()?;
+            println!("PASS measured-layout: four edges and interpolated colours");
+            Ok(())
+        }
         Commands::TestHistogram {
             acknowledge_native_capture,
             samples,
@@ -1054,7 +1091,7 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
     };
 
     let (command_tx, mut command_rx) = mpsc::channel(32);
-    let shared_state = Arc::new(SharedState::new(
+    let mut shared_state = SharedState::new(
         initial_settings,
         config.bridge_ip.clone(),
         config
@@ -1065,7 +1102,9 @@ async fn run_daemon(config_path: PathBuf) -> Result<()> {
         format!("{}x{}", config.capture_width, config.capture_height),
         config.zones.clone(),
         command_tx,
-    ));
+    );
+    shared_state.histogram_profile = config.histogram.profile;
+    let shared_state = Arc::new(shared_state);
     shared_state.configure_presets(
         config.active_preset.clone(),
         config.preset_overrides.clone(),
